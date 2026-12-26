@@ -17,6 +17,23 @@ Created by **[Kings-Bilbil](https://github.com/Kings-Bilbil)** and released unde
 
 ---
 
+## Screenshots & Demos
+
+| Dark Mode (Home) | Light Mode (Home) |
+| :---: | :---: |
+| ![RDir Dark Mode](docs/media/rdir-dark-home.png) | ![RDir Light Mode](docs/media/rdir-light-home.png) |
+
+### Dual-Pane Drag & Drop (`F3`)
+![RDir Dual-Pane Demo](docs/media/rdir-dual-pane.gif)
+
+### Command Palette (`Ctrl+K`)
+![RDir Command Palette Demo](docs/media/rdir-command-palette.gif)
+
+### Preview Pane (`Alt+P`)
+![RDir Preview Pane](docs/media/rdir-preview-pane.png)
+
+---
+
 ## Download & Install (Windows x64)
 
 ### 1. Download the Latest Release
@@ -89,6 +106,14 @@ Type directly into the top-right Search box in any folder, **Home**, or **This P
 
 *(Results cap at 2,000 items. The spinner stays visible until all passes finish, and folder/file counts appear once complete.)*
 
+### Power Features
+
+RDir goes beyond the stock Windows File Explorer with three integrated productivity tools:
+
+- **Dual-Pane (`F3`):** Split the workspace into two independent, hard-clipped file panes with a draggable divider and active pane indicator. Each pane has its own **Up** and **Sync** buttons (mirror the other pane to the current folder). Drag files directly across panes — same-volume defaults to *Move*, cross-volume defaults to *Copy*, or hold `Ctrl` (force Copy) / `Shift` (force Move).
+- **Preview Pane (`Alt+P`):** Inspect files right inside the window without launching external apps. Supports capped **64 KB text preview**, dimension-limited **image preview**, and on-demand **folder size** calculation — safely skipping symlinks, non-regular files, and cloud-only placeholders.
+- **Command Palette (`Ctrl+K`):** Instant keyboard-driven launcher for switching views, toggling Dual-Pane / Preview / Theme / Hidden items, creating files or folders, jumping to Home or This PC, compressing to ZIP, opening a terminal here, and running Undo/Redo — navigate with `↑` / `↓`, execute with `Enter`, close with `Esc`.
+
 ### Daily-Driver File Operations
 - **Native Windows Clipboard (`CF_HDROP`):** `Ctrl+C` / `Ctrl+X` / `Ctrl+V` works seamlessly between RDir, Windows File Explorer, Desktop, and other apps.
 - **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`):** Supports Rename, Move, Create/Copy, and Recycle Bin Delete/Restore (up to 50 steps) without overwriting newly created files.
@@ -98,9 +123,6 @@ Type directly into the top-right Search box in any folder, **Home**, or **This P
 - **Smart Inline Rename (`F2`):** Selects only the filename stem, warns before changing file extensions, and blocks Windows reserved names (`CON`, `NUL`, `COM1..9`, `LPT1..9`).
 - **Native Shell Icons & "Open with...":** Renders authentic Windows application/shortcut icons (with safe offline probing for risky shortcuts and non-allowlisted extensions) and invokes native `SHOpenWithDialog` off the UI thread.
 - **Virtualized Views:** `Details`, `Compact`, `Medium icons`, `Large icons`, and `Extra large icons` with lazy LRU-cached image thumbnails, resizable columns, marquee/lasso selection, and **type-ahead quick jump**.
-- **Dual-Pane (`F3`):** Hard-clipped split view with draggable divider, active pane indicator, per-pane `Up` & `Sync` buttons, and Explorer-style drag-and-drop (same-volume Move, cross-volume Copy, hold `Ctrl` to force Copy / `Shift` to force Move).
-- **Preview Pane (`Alt+P`):** Safe capped 64 KB text preview, dimension-limited image preview, and on-demand folder size.
-- **Command Palette (`Ctrl+K`):** Keyboard-navigable quick actions.
 
 ### Limitations vs. Built-in Windows Explorer
 Windows does not offer an official "Default File Explorer" setting like browsers do, so Windows Explorer (`explorer.exe`) remains responsible for the Desktop, Taskbar, Recycle Bin management UI, Control Panel, MTP phone connections, third-party right-click shell extensions, and app *Open / Save As* dialogs. RDir runs cleanly alongside it as your primary file manager.

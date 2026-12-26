@@ -247,10 +247,34 @@ pub fn deduplicate_selected_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     kept.into_iter().map(|(_, p)| p).collect()
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let ext = to_extended_path(path);
+    if let Ok(canon) = fs::canonicalize(&ext) {
+        return canon;
+    }
+    // For non-existent targets (e.g. a new `.zip` file), canonicalize the nearest existing
+    // ancestor so Windows 8.3 short names (`RUNNER~1`) and symlinks still normalize identically.
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon_parent) = fs::canonicalize(to_extended_path(parent)) {
+            for part in tail.into_iter().rev() {
+                canon_parent.push(part);
+            }
+            return canon_parent;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 pub fn is_descendant(src: &Path, dest: &Path) -> bool {
-    let src_canon = fs::canonicalize(to_extended_path(src)).unwrap_or_else(|_| src.to_path_buf());
-    let dest_canon =
-        fs::canonicalize(to_extended_path(dest)).unwrap_or_else(|_| dest.to_path_buf());
+    let src_canon = canonicalize_best_effort(src);
+    let dest_canon = canonicalize_best_effort(dest);
     let s = path_key(&src_canon);
     let d = path_key(&dest_canon);
     if d == s {
@@ -1406,6 +1430,40 @@ mod tests {
         assert_eq!(fs::read(&outside_file).unwrap(), b"untouched");
 
         let _ = fs::remove_dir(&junction_path);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_descendant_handles_nonexistent_child_and_short_paths() {
+        let root = make_temp_dir("descendant_canon");
+        let nonexistent_zip = root.join("nested").join("self.zip");
+        assert!(is_descendant(&root, &nonexistent_zip));
+
+        let sibling = root.with_file_name(format!(
+            "{}_sibling",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(!is_descendant(&root, &sibling.join("out.zip")));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+            let wide_src: Vec<u16> = root
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut buf = vec![0u16; 512];
+            let len = unsafe { GetShortPathNameW(wide_src.as_ptr(), buf.as_mut_ptr(), 512) };
+            if len > 0 && (len as usize) < buf.len() {
+                let short_root = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+                assert!(is_descendant(&short_root, &nonexistent_zip));
+                assert!(is_descendant(&root, &short_root.join("self.zip")));
+            }
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 
