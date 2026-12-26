@@ -1,4 +1,8 @@
-# RDir v1.0
+<p align="center">
+  <img src="docs/media/rdir-logo.png" alt="RDir Logo" width="128" />
+</p>
+
+<h1 align="center">RDir v1.0</h1>
 
 **RDir** is an ultra-fast, lightweight, open-source file explorer written in **pure Rust** (`eframe`/`egui` with native DirectX 12 `wgpu` on Windows — no WebView, no Electron, no background bloat), featuring a **Windows 11 File Explorer (Fluent)** interface designed for daily use.
 
@@ -193,8 +197,11 @@ RDir/
 │   │   └── watcher.rs    # Debounced real-time directory watcher (notify 9)
 │   └── rdir-app/       # Pure Rust GUI (eframe/egui + DirectX 12 wgpu)
 │       ├── build.rs      # Embeds manifest (/DEPENDENTLOADFLAG on MSVC, clean specs on GNU)
+│       ├── rdir.ico      # Multi-size Windows application icon (16–256px)
+│       ├── rdir_icon_64.png # Embedded runtime taskbar / Alt+Tab icon
 │       ├── rdir.manifest # asInvoker, longPathAware, PerMonitorV2
-│       ├── rdir.rc       # Embedded manifest + Windows VERSIONINFO metadata
+│       ├── rdir.rc       # Embedded manifest, icon & VERSIONINFO (MinGW GNU)
+│       ├── rdir_msvc.rc  # Embedded icon & VERSIONINFO (MSVC)
 │       └── src/
 │           ├── main.rs     # Startup DLL hardening, viewport & DX12 wgpu setup
 │           ├── theme.rs    # Windows 11 24H2 Dark/Light palette & system font loader

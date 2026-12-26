@@ -46,7 +46,8 @@ pub use platform::{
     QuickAccess,
 };
 pub use preview::{
-    is_safe_local_regular_file, load_preview, load_thumbnail, PreviewData, ThumbnailData,
+    decode_png_rgba, is_safe_local_regular_file, load_preview, load_thumbnail, PreviewData,
+    ThumbnailData,
 };
 pub use search::{
     deduplicate_roots, is_content_indexed_dir, search_recursive, search_roots_bfs, SearchHit,

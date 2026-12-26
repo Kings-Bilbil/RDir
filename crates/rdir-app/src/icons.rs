@@ -1033,53 +1033,26 @@ pub fn paint_ui_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32
     }
 }
 
-/// Generates a crisp 32×32 Windows 11 layered golden folder icon for the taskbar.
+/// Loads the official RDir application logo (64×64 RGBA PNG) for the taskbar and Alt+Tab switcher.
 pub fn build_app_icon() -> egui::IconData {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let idx = (y * size + x) * 4;
-
-            let in_tab = (2.5..=14.0).contains(&fx) && (5.0..=11.0).contains(&fy);
-            let in_back = (2.5..=29.5).contains(&fx) && (8.0..=27.0).contains(&fy);
-            let in_front = (2.5..=29.5).contains(&fx) && (11.5..=27.0).contains(&fy);
-
-            // Soft rounded corner mask on outer bounds
-            let near_corner = |bx: f32, by: f32| (fx - bx).hypot(fy - by) > 2.6;
-            let skip = (fx < 5.0 && fy < 10.5 && !in_tab && near_corner(5.0, 10.5))
-                || (fx < 5.0 && fy < 7.5 && near_corner(5.0, 7.5))
-                || (fx > 27.0 && fy < 10.5 && near_corner(27.0, 10.5))
-                || (fx < 5.0 && fy > 24.5 && near_corner(5.0, 24.5))
-                || (fx > 27.0 && fy > 24.5 && near_corner(27.0, 24.5));
-            if skip {
-                continue;
-            }
-
-            if in_front {
-                let t = (fy - 11.5) / 15.5;
-                if fy < 13.0 {
-                    rgba[idx] = 254;
-                    rgba[idx + 1] = 232;
-                    rgba[idx + 2] = 142;
-                } else {
-                    rgba[idx] = (249.0 - 12.0 * t) as u8;
-                    rgba[idx + 1] = (209.0 - 24.0 * t) as u8;
-                    rgba[idx + 2] = (88.0 - 18.0 * t) as u8;
-                }
-                rgba[idx + 3] = 255;
-            } else if in_tab || in_back {
-                rgba[idx] = 216;
-                rgba[idx + 1] = 158;
-                rgba[idx + 2] = 42;
-                rgba[idx + 3] = 255;
-            }
-        }
+    const ICON_PNG: &[u8] = include_bytes!("../rdir_icon_64.png");
+    if let Some(decoded) = rdir_core::decode_png_rgba(ICON_PNG) {
+        return egui::IconData {
+            rgba: decoded.rgba,
+            width: decoded.width as u32,
+            height: decoded.height as u32,
+        };
     }
 
+    // Minimal fallback if embedded PNG decoding ever failed.
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = 33;
+        px[1] = 168;
+        px[2] = 221;
+        px[3] = 255;
+    }
     egui::IconData {
         rgba,
         width: size as u32,

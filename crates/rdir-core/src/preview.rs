@@ -22,6 +22,17 @@ pub struct ThumbnailData {
     pub rgba: Vec<u8>,
 }
 
+/// Decodes an embedded PNG byte slice into raw RGBA8 pixels (used for the app icon).
+pub fn decode_png_rgba(bytes: &[u8]) -> Option<ThumbnailData> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    Some(ThumbnailData {
+        width: rgba.width() as usize,
+        height: rgba.height() as usize,
+        rgba: rgba.into_raw(),
+    })
+}
+
 /// Checks via `symlink_metadata` that `path` is a regular local file — rejecting symlinks,
 /// named pipes/devices (which can hang forever), and OneDrive cloud-only placeholders.
 pub fn is_safe_local_regular_file(path: &Path) -> io::Result<Metadata> {

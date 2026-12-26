@@ -3,9 +3,30 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+fn find_windows_rc() -> Option<PathBuf> {
+    if Command::new("rc").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc"));
+    }
+    let pf86 = env::var_os("ProgramFiles(x86)")?;
+    let bin_root = PathBuf::from(pf86)
+        .join("Windows Kits")
+        .join("10")
+        .join("bin");
+    let entries = fs::read_dir(bin_root).ok()?;
+    let mut versions: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.join("x64").join("rc.exe").is_file())
+        .collect();
+    versions.sort();
+    versions.pop().map(|p| p.join("x64").join("rc.exe"))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=rdir.manifest");
     println!("cargo:rerun-if-changed=rdir.rc");
+    println!("cargo:rerun-if-changed=rdir_msvc.rc");
+    println!("cargo:rerun-if-changed=rdir.ico");
+    println!("cargo:rerun-if-changed=rdir_icon_64.png");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -17,8 +38,33 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let manifest_path = manifest_dir.join("rdir.manifest");
     let rc_path = manifest_dir.join("rdir.rc");
+    let msvc_rc_path = manifest_dir.join("rdir_msvc.rc");
 
     if target_env == "msvc" {
+        let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
+        if let Some(rc_exe) = find_windows_rc() {
+            let res_path = out_dir.join("rdir_msvc.res");
+            let status = Command::new(rc_exe)
+                .args(["/nologo", "/fo"])
+                .arg(&res_path)
+                .arg(&msvc_rc_path)
+                .status();
+            match status {
+                Ok(s) if s.success() => {
+                    println!("cargo:rustc-link-arg-bin=rdir={}", res_path.display());
+                }
+                Ok(s) => {
+                    panic!("rc.exe exited with {s} while compiling rdir_msvc.rc");
+                }
+                Err(e) => {
+                    println!(
+                        "cargo:warning=failed to run rc.exe ({e}); skipping icon/version resource"
+                    );
+                }
+            }
+        } else {
+            println!("cargo:warning=Windows SDK rc.exe not found; skipping icon/version resource");
+        }
         println!("cargo:rustc-link-arg-bin=rdir=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bin=rdir=/MANIFESTINPUT:{}",
