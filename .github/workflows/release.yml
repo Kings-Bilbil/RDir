@@ -1,0 +1,62 @@
+name: Release
+
+permissions:
+  contents: write
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Build Windows x64 release (MSVC + CFG)
+        env:
+          RUSTFLAGS: "-C control-flow-guard"
+        run: cargo build --release -p rdir-app --locked
+
+      - name: Package release archive and SHA256 checksums
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v1.0.0-manual" }
+          $dist = "dist"
+          $pkgDir = Join-Path $dist "RDir-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+          Copy-Item "target\release\rdir.exe" $pkgDir
+          Copy-Item "README.md" $pkgDir
+          Copy-Item "LICENSE" $pkgDir
+          Copy-Item "SECURITY.md" $pkgDir
+
+          $zipPath = Join-Path $dist "RDir-$tag-windows-x64.zip"
+          Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
+          Copy-Item "target\release\rdir.exe" (Join-Path $dist "rdir.exe")
+
+          $exeHash = (Get-FileHash (Join-Path $dist "rdir.exe") -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  rdir.exe"
+            "$zipHash  RDir-$tag-windows-x64.zip"
+          ) | Set-Content (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/rdir.exe
+            dist/RDir-*-windows-x64.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

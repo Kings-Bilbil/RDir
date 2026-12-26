@@ -1,0 +1,15 @@
+/target
+*.pdb
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*.orig
+.env
+.env.*
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

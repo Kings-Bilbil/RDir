@@ -1,0 +1,230 @@
+# RDir v1.0
+
+**RDir** is an ultra-fast, lightweight, open-source file explorer written in **pure Rust** (`eframe`/`egui` with native DirectX 12 `wgpu` on Windows — no WebView, no Electron, no background bloat), featuring a **Windows 11 File Explorer (Fluent)** interface designed for daily use.
+
+Created by **[Kings-Bilbil](https://github.com/Kings-Bilbil)** and released under the **[MIT License](LICENSE)** — free to use, modify, and distribute with attribution.
+
+> **Zero UI freeze:** Every disk read, thumbnail decode, shell icon fetch, sidebar tree expand, recursive search, ZIP operation, folder-size calculation, preview load, and file transfer runs off the UI thread.
+
+---
+
+## Key Highlights
+
+- **Tiny & Native:** Single ~12 MB executable (`rdir.exe`), zero installer bloat, zero WebView2/Chromium.
+- **100% Offline & Private:** Zero telemetry, zero analytics, zero updater pings, zero background network calls.
+- **Safe by Default:** Deletes go to the OS Recycle Bin/Trash; overwrites write atomically to a temp sibling file with `sync_data()`; permanent deletion requires explicit confirmation.
+- **Security Hardened:** Built-in protections against DLL hijacking, zero-click SMB/NTLM leaks, unconfirmed UNC/device paths, zip-slip, multi-entry zip bombs, destination NTFS junction traversal, and BiDi filename spoofing.
+
+---
+
+## Download & Install (Windows x64)
+
+### 1. Download the Latest Release
+1. Open the **[RDir Releases page](https://github.com/Kings-Bilbil/RDir/releases/latest)**.
+2. Under **Assets**, download:
+   - `RDir-vX.Y.Z-windows-x64.zip` (recommended — contains `rdir.exe`, `README.md`, `LICENSE`, and `SECURITY.md`), or `rdir.exe` directly.
+   - `SHA256SUMS.txt` (optional, recommended to verify file integrity).
+
+### 2. Verify Integrity (Recommended)
+Open **PowerShell** in your download folder and run:
+
+```powershell
+Get-FileHash .\rdir.exe -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+```
+
+Confirm the printed SHA-256 hash matches the line for `rdir.exe` (or the `.zip` file) in `SHA256SUMS.txt`.
+
+### 3. Place `rdir.exe` in a Dedicated Folder
+Do **not** launch `rdir.exe` directly from your `Downloads` folder or removable USB media. Move or extract it to a permanent folder such as:
+
+```text
+%LOCALAPPDATA%\Programs\RDir\rdir.exe
+```
+
+*(Example: `C:\Users\<YourUsername>\AppData\Local\Programs\RDir\rdir.exe`)*
+
+### 4. Create a Shortcut & Pin to Taskbar
+1. Right-click `rdir.exe` → **Show more options** → **Send to** → **Desktop (create shortcut)**.
+2. Right-click `rdir.exe` (or the shortcut) → **Pin to taskbar** or **Pin to Start**.
+3. You can also launch RDir directly in any folder from PowerShell/CMD:
+   ```powershell
+   & "$env:LOCALAPPDATA\Programs\RDir\rdir.exe" "C:\Path\To\Folder"
+   ```
+
+> **Note about Windows SmartScreen:** Because RDir is a free open-source binary without a paid EV code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first launch. If you downloaded it from the official GitHub Releases page and verified `SHA256SUMS.txt`, click **More info** → **Run anyway** (or build it yourself from source below).
+
+### 5. Uninstall
+RDir is completely portable and makes no registry changes:
+1. Delete the folder `%LOCALAPPDATA%\Programs\RDir\`.
+2. *(Optional)* Delete your saved preferences folder: `%APPDATA%\RDir\`.
+
+### System Requirements
+- **OS:** Windows 10 (64-bit) or Windows 11 (64-bit) with DirectX 12 support.
+- **No extra runtimes required** (uses standard Windows system libraries and your installed Segoe UI / Segoe UI Variable font).
+
+---
+
+## Features & Usage Guide
+
+### Windows 11 Fluent Interface
+- **Integrated Tab Strip:** Drag tabs to reorder, middle-click folders/sidebar items to open in a new tab, right-click tabs for *New / Duplicate / Reopen closed / Close others*, `Ctrl+1..9`, `Ctrl+Shift+T`, borderless caption controls, and smooth edge resizing.
+- **Navigation Bar:** `Back`, `Forward`, `Up`, `Refresh`, mouse side buttons (`Back`/`Forward`), editable breadcrumb address pill (`Ctrl+L`), and live top-right **Search** box (`Ctrl+F`).
+- **Command Bar:** `+ New`, `Cut`, `Copy`, `Paste`, `Rename`, `Copy path`, `Delete`, `Sort`, `View`, `•••` (*Undo / Redo*), plus quick toggles for **Dual-Pane (`F3`)**, **Preview Pane (`Alt+P`)**, **Command Palette (`Ctrl+K`)**, and **Dark / Light Theme**.
+- **Home & This PC:** Quick Access cards, custom pinned bookmarks (`Ctrl+D`), and Windows 11 drive capacity bars.
+- **Left Navigation Pane:** Active accent pill, Quick Access shortcuts, user bookmarks, and lazy-expandable `This PC` folder tree.
+- **Status Bar:** Item count, selection summary, active drive free space, load time (ms), and quick Details / Large Icons toggle.
+
+### 3-Element Live Recursive Search
+Type directly into the top-right Search box in any folder, **Home**, or **This PC** — results stream live as you type (without pressing Enter) across deep subfolders using a 3-pass parallel BFS engine:
+1. **Filename match** (Pass 1 — fast pure `FindFirstFileExW`, zero file opens).
+2. **Metadata / Properties match** — supports structured operators:
+   - `ext:rs` or `ext:pdf` — filter by file extension
+   - `type:image` or `kind:document` — filter by category
+   - `date:2026-12` — filter by modified date
+   - `size:>10mb`, `size:<=500kb`, `size:>1g` — filter by file size
+3. **Text Content match** (Pass 2 — searches inside indexed text files on fixed drives up to 256 KB; skips `.env` files unless explicitly queried with `content:`).
+   - `content:todo` — explicitly match file contents
+   - Removable, network, optical, and heavy OS/build folders (`Windows`, `Program Files`, `WinSxS`, `target`, `node_modules`, `.git`, `AppData`) are searched by **filename & metadata only** to keep performance snappy.
+
+*(Results cap at 2,000 items. The spinner stays visible until all passes finish, and folder/file counts appear once complete.)*
+
+### Daily-Driver File Operations
+- **Native Windows Clipboard (`CF_HDROP`):** `Ctrl+C` / `Ctrl+X` / `Ctrl+V` works seamlessly between RDir, Windows File Explorer, Desktop, and other apps.
+- **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`):** Supports Rename, Move, Create/Copy, and Recycle Bin Delete/Restore (up to 50 steps) without overwriting newly created files.
+- **Built-in Pure-Rust ZIP:** *Compress to ZIP file* and *Extract All...* with progress bar, cancellation, zip-slip protection, entry-count limit, and single/cumulative zip-bomb guards.
+- **Conflict Resolution Dialog:** *Replace*, *Keep both (auto-rename)*, or *Skip* for duplicate names (including intra-batch duplicates from Search results).
+- **Natural Sorting:** Orders numbered filenames logically (`img2.jpg` before `img10.jpg`).
+- **Smart Inline Rename (`F2`):** Selects only the filename stem, warns before changing file extensions, and blocks Windows reserved names (`CON`, `NUL`, `COM1..9`, `LPT1..9`).
+- **Native Shell Icons & "Open with...":** Renders authentic Windows application/shortcut icons (with safe offline probing for risky shortcuts and non-allowlisted extensions) and invokes native `SHOpenWithDialog` off the UI thread.
+- **Virtualized Views:** `Details`, `Compact`, `Medium icons`, `Large icons`, and `Extra large icons` with lazy LRU-cached image thumbnails, resizable columns, marquee/lasso selection, and **type-ahead quick jump**.
+- **Dual-Pane (`F3`):** Hard-clipped split view with draggable divider, active pane indicator, per-pane `Up` & `Sync` buttons, and Explorer-style drag-and-drop (same-volume Move, cross-volume Copy, hold `Ctrl` to force Copy / `Shift` to force Move).
+- **Preview Pane (`Alt+P`):** Safe capped 64 KB text preview, dimension-limited image preview, and on-demand folder size.
+- **Command Palette (`Ctrl+K`):** Keyboard-navigable quick actions.
+
+### Limitations vs. Built-in Windows Explorer
+Windows does not offer an official "Default File Explorer" setting like browsers do, so Windows Explorer (`explorer.exe`) remains responsible for the Desktop, Taskbar, Recycle Bin management UI, Control Panel, MTP phone connections, third-party right-click shell extensions, and app *Open / Save As* dialogs. RDir runs cleanly alongside it as your primary file manager.
+
+---
+
+## Keyboard & Mouse Shortcuts
+
+| Input | Action |
+| :--- | :--- |
+| `Arrow Up / Down`, `PgUp / PgDn`, `Home / End` | Navigate & select items |
+| `Shift + Arrow / Home / End / PgUp / PgDn` | Extend selection range |
+| `Ctrl + Arrow` / `Space` | Move focus / toggle selection |
+| Type letters (e.g. `re`) | Type-ahead quick jump to matching item |
+| `Enter` / Double-click | Open selected folder or file |
+| Middle-click folder / sidebar item | Open in new tab |
+| Mouse Back / Forward buttons | History Back / Forward |
+| `Backspace` / `Alt+Left` / `Alt+Right` | Parent / Back / Forward |
+| `Alt+Enter` | Properties |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+L` | Focus editable address bar |
+| `Ctrl+F` / `Ctrl+Shift+F` | Focus live recursive Search box |
+| `Ctrl+K` | Command Palette |
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` / `Ctrl+1..9` | New / Close / Reopen / Jump tab |
+| `F3` / `Alt+P` / `F2` / `F5` | Dual-Pane / Preview / Inline Rename (stem) / Refresh |
+| `Ctrl+Shift+N` | Create new folder |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste (synced with Windows Explorer) |
+| `Ctrl+A` / `Ctrl+H` / `Ctrl+D` | Select all / Toggle hidden / Pin folder |
+| `Delete` / `Shift+Delete` | Recycle Bin / Permanent delete (with confirmation) |
+
+---
+
+## Configuration
+
+Settings (window size, dual-pane split ratio, column widths, theme, view mode, sort order, last directory, and bookmarks) are saved atomically as JSON at:
+
+```text
+%APPDATA%\RDir\RDir\config.json
+```
+
+Malformed or out-of-range values are automatically sanitized on load, and UNC network paths are never auto-opened at startup.
+
+---
+
+## Architecture
+
+```text
+RDir/
+├── .github/workflows/
+│   ├── ci.yml          # Format, clippy, tests, release build (CFG) & cargo audit
+│   └── release.yml     # Automated Windows x64 zip + SHA256SUMS.txt GitHub Release
+├── crates/
+│   ├── rdir-core/      # Pure filesystem & OS engine (zero GUI dependencies)
+│   │   ├── archive.rs    # Pure-Rust ZIP compress & extract (zip-slip/zip-bomb safe)
+│   │   ├── cache.rs      # Bounded LRU directory cache
+│   │   ├── clipboard.rs  # Native Windows CF_HDROP + Preferred DropEffect
+│   │   ├── config.rs     # Atomic, sanitized JSON settings
+│   │   ├── drives.rs     # Native Win32 & cross-platform drive enumeration
+│   │   ├── entry.rs      # Entry model, BiDi sanitization, natural_cmp, parallel sort
+│   │   ├── listing.rs    # Fast directory & lazy subdirectory listing
+│   │   ├── ops.rs        # Safe copy/move/rename/create/conflicts/junction-safe ops
+│   │   ├── platform.rs   # DLL hardening, strict UNC check, MotW, shell launch
+│   │   ├── preview.rs    # Capped text, bounded image preview & thumbnail loader
+│   │   ├── search.rs     # 3-pass parallel BFS recursive search
+│   │   ├── shell_icon.rs # Safe native Windows Shell icon extractor
+│   │   ├── sizes.rs      # Cancellable on-demand recursive folder size calculator
+│   │   ├── undo.rs       # Bounded Undo/Redo stack + safe Recycle Bin restore
+│   │   └── watcher.rs    # Debounced real-time directory watcher (notify 9)
+│   └── rdir-app/       # Pure Rust GUI (eframe/egui + DirectX 12 wgpu)
+│       ├── build.rs      # Embeds manifest (/DEPENDENTLOADFLAG on MSVC, clean specs on GNU)
+│       ├── rdir.manifest # asInvoker, longPathAware, PerMonitorV2
+│       ├── rdir.rc       # Embedded manifest + Windows VERSIONINFO metadata
+│       └── src/
+│           ├── main.rs     # Startup DLL hardening, viewport & DX12 wgpu setup
+│           ├── theme.rs    # Windows 11 24H2 Dark/Light palette & system font loader
+│           ├── icons.rs    # Fluent layered folder, location & UI icons
+│           ├── chrome.rs   # Tab strip, address/search, command & status bars
+│           ├── sidebar.rs  # Left navigation pane with lazy folder tree
+│           ├── state.rs    # TabLocation, dialogs, caches, selection helpers
+│           ├── worker.rs   # Bounded thread pools & serial file-op queue
+│           ├── views.rs    # Dual-Pane, Home, This PC, Details, Grid, Search, Preview
+│           └── app.rs      # eframe::App event loop, clipboard, undo, shortcuts
+├── SECURITY.md         # Security policy & vulnerability reporting
+├── THREAT-MODEL.md     # Formal principals, trust boundaries & invariants
+├── CONTRIBUTING.md     # Design principles & pull request guide
+└── LICENSE             # MIT License (Copyright (c) 2026 Kings-Bilbil)
+```
+
+---
+
+## Security & Crash Safety
+
+- See **[SECURITY.md](SECURITY.md)** for the offline security posture, Mark-of-the-Web preservation, DLL search-order hardening, archive/image limits, and private vulnerability reporting.
+- See **[THREAT-MODEL.md](THREAT-MODEL.md)** for the formal threat model (principals, trust boundaries, enforced invariants, and non-goals).
+
+---
+
+## Building from Source
+
+Requires **Rust 1.95+** (stable). Both **MSVC** (recommended for official releases) and **MinGW GNU** toolchains are supported on Windows.
+
+```powershell
+git clone https://github.com/Kings-Bilbil/RDir.git
+cd RDir
+
+# Verify formatting, lints, and tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+
+# Build optimized release binary (MSVC recommended with CFG)
+$env:RUSTFLAGS = "-C control-flow-guard"   # MSVC only
+cargo build --release -p rdir-app --locked
+```
+
+Output binary: `target\release\rdir.exe`.
+
+---
+
+## Author & Contributing
+
+- **Creator & Maintainer:** [Kings-Bilbil](https://github.com/Kings-Bilbil)
+- Contributions, bug reports, and feature ideas are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details. You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of this software, provided you keep the original copyright notice (`Copyright (c) 2026 Kings-Bilbil`).
