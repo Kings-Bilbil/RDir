@@ -56,6 +56,8 @@ Get-Content .\SHA256SUMS.txt
 
 Confirm the printed SHA-256 hash matches the line for `rdir.exe` (or the `.zip` file) in `SHA256SUMS.txt`.
 
+- **VirusTotal Scan (`v1.0.0` `rdir.exe`):** [View VirusTotal report](https://www.virustotal.com/gui/file/3f9cda92d60117688e0f57e11f9ed4e018998cda9f92172ea7e5f41f9470e5ff) (SHA-256: `3f9cda92d60117688e0f57e11f9ed4e018998cda9f92172ea7e5f41f9470e5ff`)
+
 ### 3. Place `rdir.exe` in a Dedicated Folder
 Do **not** launch `rdir.exe` directly from your `Downloads` folder or removable USB media. Move or extract it to a permanent folder such as:
 
