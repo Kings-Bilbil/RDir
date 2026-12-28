@@ -26,6 +26,9 @@ cargo run -p rdir-app
 
 # Build optimized release binary
 cargo build --release -p rdir-app
+
+# Optional: build Windows installer locally (requires Inno Setup 6)
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "installer\rdir.iss"
 ```
 
 ## Safety Tip

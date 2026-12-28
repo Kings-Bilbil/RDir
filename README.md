@@ -83,7 +83,11 @@ Confirm the printed SHA-256 hash matches the corresponding line in `SHA256SUMS.t
 
 > **Note about Windows SmartScreen:** Because RDir is a free open-source binary without a paid EV code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first launch (for either `setup.exe` or `rdir.exe`). If you downloaded it from the official GitHub Releases page and verified `SHA256SUMS.txt`, click **More info** → **Run anyway** (or build it yourself from source below).
 
-### 5. Uninstall
+### 5. Upgrading
+- **Installer:** Download and run the newer `RDir-vX.Y.Z-windows-x64-setup.exe` without uninstalling first — it automatically closes any running RDir instance, upgrades in place, and keeps all preferences & bookmarks in `%APPDATA%\RDir\`.
+- **Portable:** Close RDir, download the newer `rdir.exe` (or extract from `RDir-vX.Y.Z-windows-x64.zip`), and overwrite the existing `rdir.exe` in `%LOCALAPPDATA%\Programs\RDir\`.
+
+### 6. Uninstall
 - **Installer:** Open **Windows Settings → Apps → Installed apps → RDir → Uninstall** (also removes any optional *"Open in RDir"* right-click menu entry added by the installer).
 - **Portable:** Delete the folder `%LOCALAPPDATA%\Programs\RDir\`.
 - *(Optional, both options)* Delete your saved preferences folder: `%APPDATA%\RDir\`.
@@ -100,7 +104,7 @@ Confirm the printed SHA-256 hash matches the corresponding line in `SHA256SUMS.t
 - **Integrated Tab Strip:** Drag tabs to reorder, middle-click folders/sidebar items to open in a new tab, right-click tabs for *New / Duplicate / Reopen closed / Close others*, `Ctrl+1..9`, `Ctrl+Shift+T`, borderless caption controls, and smooth edge resizing.
 - **Navigation Bar:** `Back`, `Forward`, `Up`, `Refresh`, mouse side buttons (`Back`/`Forward`), editable breadcrumb address pill (`Ctrl+L`), and live top-right **Search** box (`Ctrl+F`).
 - **Command Bar:** `+ New`, `Cut`, `Copy`, `Paste`, `Rename`, `Copy path`, `Delete`, `Sort`, `View`, `•••` (*Undo / Redo*), plus quick toggles for **Dual-Pane (`F3`)**, **Preview Pane (`Alt+P`)**, **Command Palette (`Ctrl+K`)**, and **Dark / Light Theme**.
-- **Home & This PC:** Quick Access cards, custom pinned bookmarks (`Ctrl+D`), and Windows 11 drive capacity bars.
+- **Home & This PC:** Opens directly to **Home** on normal startup (matching Windows 11 File Explorer), with Quick Access cards, custom pinned bookmarks (`Ctrl+D`), and Windows 11 drive capacity bars. Passing a folder path on the command line opens that folder directly.
 - **Left Navigation Pane:** Active accent pill, Quick Access shortcuts, user bookmarks, and lazy-expandable `This PC` folder tree.
 - **Status Bar:** Item count, selection summary, active drive free space, load time (ms), and quick Details / Large Icons toggle.
 
@@ -123,7 +127,7 @@ Type directly into the top-right Search box in any folder, **Home**, or **This P
 RDir goes beyond the stock Windows File Explorer with three integrated productivity tools:
 
 - **Dual-Pane (`F3`):** Split the workspace into two independent, hard-clipped file panes with a draggable divider and active pane indicator. Each pane has its own **Up** and **Sync** buttons (mirror the other pane to the current folder). Drag files directly across panes — same-volume defaults to *Move*, cross-volume defaults to *Copy*, or hold `Ctrl` (force Copy) / `Shift` (force Move).
-- **Preview Pane (`Alt+P`):** Inspect files right inside the window without launching external apps. Supports capped **64 KB text preview**, dimension-limited **image preview**, and on-demand **folder size** calculation — safely skipping symlinks, non-regular files, and cloud-only placeholders.
+- **Preview Pane (`Alt+P`):** Inspect files right inside the window without launching external apps. Supports capped **64 KB text preview**, dimension-limited **image preview**, Windows Shell **thumbnail previews for videos, extended images (HEIC/AVIF/SVG/TIFF/RAW), and PDFs**, and on-demand **folder size** calculation — safely skipping symlinks, non-regular files, network drives, and cloud-only placeholders.
 - **Command Palette (`Ctrl+K`):** Instant keyboard-driven launcher for switching views, toggling Dual-Pane / Preview / Theme / Hidden items, creating files or folders, jumping to Home or This PC, compressing to ZIP, opening a terminal here, and running Undo/Redo — navigate with `↑` / `↓`, execute with `Enter`, close with `Esc`.
 
 ### Daily-Driver File Operations
@@ -169,13 +173,13 @@ Windows does not offer an official "Default File Explorer" setting like browsers
 
 ## Configuration
 
-Settings (window size, dual-pane split ratio, column widths, theme, view mode, sort order, last directory, and bookmarks) are saved atomically as JSON at:
+Settings (window size, dual-pane split ratio, column widths, theme, view mode, sort order, and bookmarks) are saved atomically as JSON at:
 
 ```text
 %APPDATA%\RDir\RDir\config.json
 ```
 
-Malformed or out-of-range values are automatically sanitized on load, and UNC network paths are never auto-opened at startup.
+Malformed or out-of-range values are automatically sanitized on load. RDir always opens directly to **Home** on normal startup unless launched with a folder path argument (and UNC network paths require confirmation and are never auto-opened).
 
 ---
 
@@ -184,22 +188,25 @@ Malformed or out-of-range values are automatically sanitized on load, and UNC ne
 ```text
 RDir/
 ├── .github/workflows/
-│   ├── ci.yml          # Format, clippy, tests, release build (CFG) & cargo audit
-│   └── release.yml     # Automated Windows x64 zip + SHA256SUMS.txt GitHub Release
+│   ├── ci.yml          # Format, clippy, tests, release build (CFG), installer & cargo audit
+│   └── release.yml     # Automated Windows x64 installer, portable zip + SHA256SUMS.txt Release
+├── installer/
+│   └── rdir.iss        # Per-user Inno Setup 6 Windows x64 installer script
 ├── crates/
 │   ├── rdir-core/      # Pure filesystem & OS engine (zero GUI dependencies)
 │   │   ├── archive.rs    # Pure-Rust ZIP compress & extract (zip-slip/zip-bomb safe)
 │   │   ├── cache.rs      # Bounded LRU directory cache
 │   │   ├── clipboard.rs  # Native Windows CF_HDROP + Preferred DropEffect
 │   │   ├── config.rs     # Atomic, sanitized JSON settings
+│   │   ├── drag_drop.rs  # Native Windows OLE outbound drag-and-drop (SHDoDragDrop)
 │   │   ├── drives.rs     # Native Win32 & cross-platform drive enumeration
 │   │   ├── entry.rs      # Entry model, BiDi sanitization, natural_cmp, parallel sort
 │   │   ├── listing.rs    # Fast directory & lazy subdirectory listing
 │   │   ├── ops.rs        # Safe copy/move/rename/create/conflicts/junction-safe ops
 │   │   ├── platform.rs   # DLL hardening, strict UNC check, MotW, shell launch
-│   │   ├── preview.rs    # Capped text, bounded image preview & thumbnail loader
+│   │   ├── preview.rs    # Capped text, bounded image preview & media thumbnail loader
 │   │   ├── search.rs     # 3-pass parallel BFS recursive search
-│   │   ├── shell_icon.rs # Safe native Windows Shell icon extractor
+│   │   ├── shell_icon.rs # Safe native Windows Shell icon & media thumbnail extractor
 │   │   ├── sizes.rs      # Cancellable on-demand recursive folder size calculator
 │   │   ├── undo.rs       # Bounded Undo/Redo stack + safe Recycle Bin restore
 │   │   └── watcher.rs    # Debounced real-time directory watcher (notify 9)
@@ -254,6 +261,14 @@ cargo build --release -p rdir-app --locked
 ```
 
 Output binary: `target\release\rdir.exe`.
+
+*(Optional)* Build the per-user Windows installer locally with **[Inno Setup 6](https://jrsoftware.org/isinfo.php)**:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "installer\rdir.iss"
+```
+
+Output installer: `dist\RDir-vX.Y.Z-windows-x64-setup.exe`.
 
 ---
 
