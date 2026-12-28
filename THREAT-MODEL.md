@@ -1,6 +1,6 @@
 # RDir Threat Model
 
-This document defines the principals, trust boundaries, protected assets, enforced security invariants, and non-goals for **RDir** (`v1.1.0`).
+This document defines the principals, trust boundaries, protected assets, enforced security invariants, and non-goals for **RDir** (`v1.1.1`).
 
 ## Principals
 
