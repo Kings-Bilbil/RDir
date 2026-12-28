@@ -1,6 +1,6 @@
 # RDir Threat Model
 
-This document defines the principals, trust boundaries, protected assets, enforced security invariants, and non-goals for **RDir** (`v1.1.1`).
+This document defines the principals, trust boundaries, protected assets, enforced security invariants, and non-goals for **RDir** (`v2.0.0`, **Windows 10/11 64-bit only**, native Win32 + Direct2D/DirectWrite architecture).
 
 ## Principals
 
@@ -23,7 +23,7 @@ This document defines the principals, trust boundaries, protected assets, enforc
 |---|---|---|
 | Filesystem → UI | Filenames cannot spoof extensions visually via BiDi/control characters | `sanitize_display_name()` in `rdir-core/src/entry.rs` |
 | Filesystem → Windows Shell (Icons & Thumbnails) | Browsing a folder never triggers live shell icon probing on non-allowlisted extensions, UNC/device paths, removable drives, or MotW/remote shortcuts; live Shell thumbnail extraction (`IShellItemImageFactory::GetImage`) is strictly restricted to allowlisted local regular media/document files (never UNC/network drives, symlinks, cloud-only placeholders, or shortcuts) | `shell_icon.rs`, `platform.rs` (`is_unc_path`, `is_network_drive_path`, `is_removable_or_network_path`, `shortcut_has_remote_reference`), `preview.rs` (`is_safe_local_regular_file`), `state.rs` (`shell_icon_cache_key`) |
-| Entry Points → Network (UNC/Device) | Only normal local paths and verbatim local drive paths (`\\?\X:\...`) skip confirmation; navigation, new tabs, clipboard paste, and external drops require explicit confirmation | `platform.rs` (`is_unc_path`), `app.rs`, `views.rs` (`ConfirmUncNavigation`, `ConfirmUncTransfer`) |
+| Entry Points → Network (UNC/Device) | Only normal local paths and verbatim local drive paths (`\\?\X:\...`) skip confirmation; navigation, new tabs, clipboard paste, and external drops require explicit confirmation | `platform.rs` (`is_unc_path`), `app.rs`, `ui_views.rs` (`ConfirmUncNavigation`, `ConfirmUncTransfer`) |
 | Untrusted `.zip` → Local Disk | Extraction blocks zip-slip, ADS/DOS device names, >50,000 entries, >4 GiB / >90% free disk, and single-entry or cumulative >100× zip bombs; preserves MotW even on long paths | `archive.rs`, `zip 9.10.0` `enclosed_name()` |
 | Copy/Overwrite → Destination | Copying never writes through source or destination symlinks/NTFS junctions and never truncates existing files on cancel or disk full | `ops.rs` (`copy_recursive`, `copy_file_stream`, `atomic_replace_file`) |
 | Launch Folder → Process Loader | Runtime loads restrict to System32 via `SetDefaultDllDirectories`; MSVC release binaries additionally embed `/DEPENDENTLOADFLAG:0x800` and CFG | `platform.rs` (`harden_dll_search_order`), `crates/rdir-app/build.rs`, `.github/workflows/ci.yml` |

@@ -54,6 +54,18 @@ pub fn harden_dll_search_order() {
 #[cfg(not(windows))]
 pub fn harden_dll_search_order() {}
 
+/// Hints Windows to trim unused pages from this process's working set (useful on minimize).
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
+
 /// Resolves the active Windows System32 directory via `GetSystemDirectoryW`.
 #[cfg(windows)]
 pub fn windows_system_dir() -> PathBuf {
@@ -443,8 +455,11 @@ pub fn open_item(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn open_item(path: &Path) -> io::Result<()> {
-    open::that_detached(path)
+pub fn open_item(_path: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "RDir is Windows-only",
+    ))
 }
 
 /// Opens the native Windows "Open with..." dialog directly via `SHOpenWithDialog`

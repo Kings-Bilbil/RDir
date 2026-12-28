@@ -2,9 +2,11 @@
   <img src="docs/media/rdir-logo.png" alt="RDir Logo" width="128" />
 </p>
 
-<h1 align="center">RDir v1.1</h1>
+<h1 align="center">RDir v2.0</h1>
 
-**RDir** is an ultra-fast, lightweight, open-source file explorer written in **pure Rust** (`eframe`/`egui` with native DirectX 12 `wgpu` on Windows — no WebView, no Electron, no background bloat), featuring a **Windows 11 File Explorer (Fluent)** interface designed for daily use.
+**RDir** is an ultra-fast, lightweight, open-source file explorer **built exclusively for Windows (Windows 10 / 11 64-bit)** in **pure Rust** using native **Win32, Direct2D & DirectWrite** — no WebView, no Electron, no DirectX 12 GPU bloat, and no background bloat — featuring a **Windows 11 File Explorer (Fluent)** interface designed for daily use.
+
+> **Platform support:** RDir is **Windows-only** (Windows 10/11 64-bit). Linux and macOS are not supported.
 
 Created by **[Kings-Bilbil](https://github.com/Kings-Bilbil)** and released under the **[MIT License](LICENSE)** — free to use, modify, and distribute with attribution.
 
@@ -14,7 +16,7 @@ Created by **[Kings-Bilbil](https://github.com/Kings-Bilbil)** and released unde
 
 ## Key Highlights
 
-- **Tiny & Native:** Single ~12 MB executable (`rdir.exe`), zero WebView2/Chromium — available as both a **per-user Windows Installer** (`setup.exe`, no admin required) and a **portable** `.zip` / `.exe`.
+- **Tiny & Native:** Single **~3.2 MB** executable (`rdir.exe`) using **~11 MB Private Working Set RAM** at idle/Home (measured on Windows 11, lighter than stock File Explorer), zero WebView2/Chromium, zero DirectX 12 GPU driver bloat — available as both a **per-user Windows Installer** (`setup.exe`, no admin required) and a **portable** `.zip` / `.exe`.
 - **100% Offline & Private:** Zero telemetry, zero analytics, zero updater pings, zero background network calls.
 - **Safe by Default:** Deletes go to the OS Recycle Bin/Trash; overwrites write atomically to a temp sibling file with `sync_data()`; permanent deletion requires explicit confirmation.
 - **Security Hardened:** Built-in protections against DLL hijacking, zero-click SMB/NTLM leaks, unconfirmed UNC/device paths, zip-slip, multi-entry zip bombs, destination NTFS junction traversal, and BiDi filename spoofing.
@@ -93,8 +95,8 @@ Confirm the printed SHA-256 hash matches the corresponding line in `SHA256SUMS.t
 - *(Optional, both options)* Delete your saved preferences folder: `%APPDATA%\RDir\`.
 
 ### System Requirements
-- **OS:** Windows 10 (64-bit) or Windows 11 (64-bit) with DirectX 12 support.
-- **No extra runtimes required** (uses standard Windows system libraries and your installed Segoe UI / Segoe UI Variable font).
+- **OS:** **Windows 10 (64-bit) or Windows 11 (64-bit) only** (Linux and macOS are not supported).
+- **No extra runtimes or DirectX 12 GPU required** (uses native Win32, Direct2D, DirectWrite, and your installed Segoe UI / Segoe UI Variable font).
 
 ---
 
@@ -210,23 +212,27 @@ RDir/
 │   │   ├── sizes.rs      # Cancellable on-demand recursive folder size calculator
 │   │   ├── undo.rs       # Bounded Undo/Redo stack + safe Recycle Bin restore
 │   │   └── watcher.rs    # Debounced real-time directory watcher (notify 9)
-│   └── rdir-app/       # Pure Rust GUI (eframe/egui + DirectX 12 wgpu)
+│   └── rdir-app/       # Pure Rust native Windows GUI (Win32 + Direct2D/DirectWrite)
 │       ├── build.rs      # Embeds manifest (/DEPENDENTLOADFLAG on MSVC, clean specs on GNU)
 │       ├── rdir.ico      # Multi-size Windows application icon (16–256px)
-│       ├── rdir_icon_64.png # Embedded runtime taskbar / Alt+Tab icon
 │       ├── rdir.manifest # asInvoker, longPathAware, PerMonitorV2
 │       ├── rdir.rc       # Embedded manifest, icon & VERSIONINFO (MinGW GNU)
 │       ├── rdir_msvc.rc  # Embedded icon & VERSIONINFO (MSVC)
 │       └── src/
-│           ├── main.rs     # Startup DLL hardening, viewport & DX12 wgpu setup
-│           ├── theme.rs    # Windows 11 24H2 Dark/Light palette & system font loader
-│           ├── icons.rs    # Fluent layered folder, location & UI icons
-│           ├── chrome.rs   # Tab strip, address/search, command & status bars
-│           ├── sidebar.rs  # Left navigation pane with lazy folder tree
-│           ├── state.rs    # TabLocation, dialogs, caches, selection helpers
-│           ├── worker.rs   # Bounded thread pools & serial file-op queue
-│           ├── views.rs    # Dual-Pane, Home, This PC, Details, Grid, Search, Preview
-│           └── app.rs      # eframe::App event loop, clipboard, undo, shortcuts
+│           ├── main.rs       # Startup DLL hardening & Win32 entry point
+│           ├── win32.rs      # Borderless Win11 window, DWM, DPI, OLE IDropTarget
+│           ├── d2d.rs        # Direct2D/DirectWrite ClearType renderer & DIB backbuffer
+│           ├── geom.rs       # Geometry, color, modifier & text style primitives
+│           ├── theme.rs      # Windows 11 24H2 Dark/Light color palettes
+│           ├── icons.rs      # Fluent layered folder, location, video & UI icons
+│           ├── text_input.rs # Native DirectWrite editable text input with IME/selection
+│           ├── menu.rs       # Fluent rounded popup & context menus
+│           ├── state.rs      # TabLocation, dialogs, LRU bitmap caches, selection
+│           ├── worker.rs     # Bounded thread pools & PostMessageW wakeup queue
+│           ├── ui_chrome.rs  # Tab strip, address/search, command & status bars
+│           ├── ui_sidebar.rs # Left navigation pane with lazy folder tree
+│           ├── ui_views.rs   # Dual-Pane, Home, This PC, Details, Grid, Search, Preview
+│           └── app.rs        # Event handling, clipboard, undo/redo, shortcuts
 ├── SECURITY.md         # Security policy & vulnerability reporting
 ├── THREAT-MODEL.md     # Formal principals, trust boundaries & invariants
 ├── CONTRIBUTING.md     # Design principles & pull request guide

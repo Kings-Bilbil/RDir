@@ -196,8 +196,22 @@ fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
             return None;
         }
         if let Some(hicon) = get_imagelist_icon(SHIL_JUMBO as i32, icon_idx) {
-            if let Some(data) = hicon_to_rgba(hicon) {
+            if let Some(mut data) = hicon_to_rgba(hicon) {
                 if !is_small_in_jumbo_corner(&data) {
+                    if data.width > 128 || data.height > 128 {
+                        let img = image::RgbaImage::from_raw(
+                            data.width as u32,
+                            data.height as u32,
+                            data.rgba,
+                        )?;
+                        let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(128, 128);
+                        let rgba = thumb.to_rgba8();
+                        data = ThumbnailData {
+                            width: rgba.width() as usize,
+                            height: rgba.height() as usize,
+                            rgba: rgba.into_raw(),
+                        };
+                    }
                     return Some(data);
                 }
             }

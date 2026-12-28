@@ -24,8 +24,8 @@ pub mod watcher;
 pub use archive::{compress_to_zip, extract_zip};
 pub use cache::DirCache;
 pub use clipboard::{
-    clear_clipboard_files, get_clipboard_files, has_clipboard_files, set_clipboard_files,
-    OsClipboardFiles, OsClipboardMode,
+    clear_clipboard_files, get_clipboard_files, get_clipboard_text, has_clipboard_files,
+    set_clipboard_files, set_clipboard_text, OsClipboardFiles, OsClipboardMode,
 };
 pub use config::{AppConfig, ViewMode};
 pub use drag_drop::{
@@ -47,8 +47,8 @@ pub use ops::{
 pub use platform::{
     allow_foreground_activation, copy_zone_identifier, harden_dll_search_order, has_internet_motw,
     is_network_drive_path, is_removable_or_network_path, is_unc_path, open_item, open_terminal_in,
-    open_with_dialog, quick_access_dirs, shortcut_has_remote_reference, windows_fonts_dir,
-    windows_system_dir, QuickAccess,
+    open_with_dialog, quick_access_dirs, shortcut_has_remote_reference, trim_working_set,
+    windows_fonts_dir, windows_system_dir, QuickAccess,
 };
 pub use preview::{
     decode_png_rgba, is_safe_local_regular_file, load_preview, load_thumbnail, PreviewData,

@@ -12,6 +12,17 @@ pub struct OsClipboardFiles {
     pub paths: Vec<PathBuf>,
 }
 
+/// Encodes a string into null-terminated UTF-16 for `CF_UNICODETEXT`.
+pub fn encode_clipboard_text_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Decodes a null-terminated UTF-16 slice from `CF_UNICODETEXT`.
+pub fn decode_clipboard_text_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
 /// Encodes paths into null-separated UTF-16 with a trailing double-null terminator (`DROPFILES`).
 /// Uses native `encode_wide()` on Windows to preserve non-UTF-8 UTF-16 filenames losslessly.
 pub fn encode_dropfiles_wide(paths: &[PathBuf]) -> Vec<u16> {
@@ -81,7 +92,7 @@ mod win {
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
-    use windows_sys::Win32::System::Ole::CF_HDROP;
+    use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, HWND_MESSAGE,
@@ -310,11 +321,81 @@ mod win {
             }
         }
     }
+
+    pub fn set_clipboard_text(text: &str) -> io::Result<()> {
+        let wide = encode_clipboard_text_wide(text);
+        let bytes = wide
+            .len()
+            .checked_mul(size_of::<u16>())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Text too large"))?;
+
+        let owner = ClipboardOwnerWindow::new();
+        unsafe {
+            if OpenClipboard(owner.0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _guard = ClipboardGuard;
+            if EmptyClipboard() == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+            if hmem.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let hmem_guard = GlobalMemGuard(hmem);
+
+            let ptr = GlobalLock(hmem_guard.0) as *mut u16;
+            if ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem_guard.0);
+
+            if SetClipboardData(CF_UNICODETEXT as u32, hmem_guard.0 as HANDLE).is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = hmem_guard.disarm();
+        }
+        Ok(())
+    }
+
+    pub fn get_clipboard_text() -> Option<String> {
+        const MAX_TEXT_UNITS: usize = 1024 * 1024;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 {
+                return None;
+            }
+            if OpenClipboard(null_mut()) == 0 {
+                return None;
+            }
+            let _guard = ClipboardGuard;
+
+            let handle = GetClipboardData(CF_UNICODETEXT as u32);
+            if handle.is_null() {
+                return None;
+            }
+            let byte_len = GlobalSize(handle as HGLOBAL);
+            let max_units = (byte_len / size_of::<u16>()).min(MAX_TEXT_UNITS);
+            if max_units == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(handle as HGLOBAL) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let result = decode_clipboard_text_wide(slice);
+            GlobalUnlock(handle as HGLOBAL);
+            Some(result)
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use win::{
-    clear_clipboard_files, get_clipboard_files, has_clipboard_files, set_clipboard_files,
+    clear_clipboard_files, get_clipboard_files, get_clipboard_text, has_clipboard_files,
+    set_clipboard_files, set_clipboard_text,
 };
 
 #[cfg(not(windows))]
@@ -337,6 +418,16 @@ pub fn has_clipboard_files() -> bool {
     false
 }
 
+#[cfg(not(windows))]
+pub fn set_clipboard_text(_text: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn get_clipboard_text() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +442,14 @@ mod tests {
         assert!(encoded.ends_with(&[0, 0]));
         let decoded = decode_dropfiles_wide(&encoded);
         assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn clipboard_text_wide_roundtrip() {
+        let sample = "Halo RDir — file 🚀.txt";
+        let encoded = encode_clipboard_text_wide(sample);
+        assert_eq!(encoded.last(), Some(&0));
+        assert_eq!(decode_clipboard_text_wide(&encoded), sample);
+        assert_eq!(decode_clipboard_text_wide(&[65, 66, 0, 67]), "AB");
     }
 }

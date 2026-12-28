@@ -11,8 +11,53 @@ use rdir_core::{
     DriveInfo, FileEntry, OpResult, PreviewData, SearchHit, SortKey, SortOrder, ThumbnailData,
     TransferProgress, UndoAction,
 };
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::state::PaneId;
+
+pub const WM_APP_WORKER: u32 = WM_APP + 1;
+
+/// Lightweight coalescing wakeup handle that posts a single `WM_APP_WORKER`
+/// message to the Win32 UI thread so idle CPU stays at 0%.
+#[derive(Clone)]
+pub struct UiWakeup {
+    hwnd: isize,
+    pending: Arc<AtomicBool>,
+}
+
+impl UiWakeup {
+    pub fn new(hwnd: isize) -> Self {
+        Self {
+            hwnd,
+            pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn wake(&self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    WM_APP_WORKER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn clear_pending(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug)]
 pub enum IconLoadResult {
@@ -90,7 +135,7 @@ pub enum WorkerEvent {
 
 struct ThumbJob {
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     path: PathBuf,
     max_dim: u32,
 }
@@ -117,7 +162,7 @@ fn thumb_pool_tx() -> &'static Sender<ThumbJob> {
                         path: job.path,
                         result,
                     });
-                    job.ctx.request_repaint();
+                    job.wakeup.wake();
                 }
             });
         }
@@ -127,7 +172,7 @@ fn thumb_pool_tx() -> &'static Sender<ThumbJob> {
 
 struct ShellIconJob {
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     cache_key: String,
     path: PathBuf,
     large: bool,
@@ -156,7 +201,7 @@ fn icon_pool_tx() -> &'static Sender<ShellIconJob> {
                         large: job.large,
                         result,
                     });
-                    job.ctx.request_repaint();
+                    job.wakeup.wake();
                 }
             });
         }
@@ -170,7 +215,6 @@ fn op_queue_tx() -> &'static Sender<OpJob> {
     static OP_QUEUE: OnceLock<Sender<OpJob>> = OnceLock::new();
     OP_QUEUE.get_or_init(|| {
         let (tx, rx) = unbounded::<OpJob>();
-        // Execute mutating file operations serially so rapid Paste/Delete never race.
         std::thread::spawn(move || {
             while let Ok(job) = rx.recv() {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -193,7 +237,7 @@ pub struct ListDirRequest {
     pub preserve_selection: bool,
 }
 
-pub fn spawn_list_dir(tx: Sender<WorkerEvent>, ctx: egui::Context, req: ListDirRequest) {
+pub fn spawn_list_dir(tx: Sender<WorkerEvent>, wakeup: UiWakeup, req: ListDirRequest) {
     std::thread::spawn(move || {
         let start = Instant::now();
         let res = list_directory(&req.path, req.show_hidden, req.sort_key, req.sort_order)
@@ -208,12 +252,11 @@ pub fn spawn_list_dir(tx: Sender<WorkerEvent>, ctx: egui::Context, req: ListDirR
             elapsed_ms,
             preserve_selection: req.preserve_selection,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     });
 }
 
-/// Single-flight drive enumeration so disconnected network drives never stack threads.
-pub fn spawn_list_drives(tx: Sender<WorkerEvent>, ctx: egui::Context) {
+pub fn spawn_list_drives(tx: Sender<WorkerEvent>, wakeup: UiWakeup) {
     if DRIVES_LOADING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
@@ -224,30 +267,30 @@ pub fn spawn_list_drives(tx: Sender<WorkerEvent>, ctx: egui::Context) {
         let drives = list_drives();
         DRIVES_LOADING.store(false, Ordering::Release);
         let _ = tx.send(WorkerEvent::DrivesLoaded(drives));
-        ctx.request_repaint();
+        wakeup.wake();
     });
 }
 
 pub fn spawn_list_subdirs(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     parent: PathBuf,
     show_hidden: bool,
 ) {
     std::thread::spawn(move || {
         let subdirs = list_subdirectories(&parent, show_hidden).unwrap_or_default();
         let _ = tx.send(WorkerEvent::SubdirsLoaded { parent, subdirs });
-        ctx.request_repaint();
+        wakeup.wake();
     });
 }
 
-pub fn spawn_thumbnail(tx: Sender<WorkerEvent>, ctx: egui::Context, path: PathBuf, max_dim: u32) {
+pub fn spawn_thumbnail(tx: Sender<WorkerEvent>, wakeup: UiWakeup, path: PathBuf, max_dim: u32) {
     let fallback_tx = tx.clone();
     let fallback_path = path.clone();
     if thumb_pool_tx()
         .try_send(ThumbJob {
             tx,
-            ctx,
+            wakeup,
             path,
             max_dim,
         })
@@ -262,7 +305,7 @@ pub fn spawn_thumbnail(tx: Sender<WorkerEvent>, ctx: egui::Context, path: PathBu
 
 pub fn spawn_shell_icon(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     cache_key: String,
     path: PathBuf,
     large: bool,
@@ -272,7 +315,7 @@ pub fn spawn_shell_icon(
     if icon_pool_tx()
         .try_send(ShellIconJob {
             tx,
-            ctx,
+            wakeup,
             cache_key,
             path,
             large,
@@ -289,7 +332,7 @@ pub fn spawn_shell_icon(
 
 pub fn spawn_folder_size(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     pane: PaneId,
     tab_id: u64,
     path: PathBuf,
@@ -303,23 +346,23 @@ pub fn spawn_folder_size(
             path,
             size,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     });
 }
 
-pub fn spawn_preview(tx: Sender<WorkerEvent>, ctx: egui::Context, seq: u64, path: PathBuf) {
+pub fn spawn_preview(tx: Sender<WorkerEvent>, wakeup: UiWakeup, seq: u64, path: PathBuf) {
     std::thread::spawn(move || {
         let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_preview(&path)))
             .unwrap_or_else(|_| PreviewData::Error(String::from("Preview crashed on this file")));
         let _ = tx.send(WorkerEvent::PreviewLoaded { seq, path, data });
-        ctx.request_repaint();
+        wakeup.wake();
     });
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_search(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     pane: PaneId,
     tab_id: u64,
     seq: u64,
@@ -339,7 +382,7 @@ pub fn spawn_search(
         )));
         let buf_cb = Arc::clone(&buf);
         let tx_hits = tx.clone();
-        let ctx_hits = ctx.clone();
+        let wakeup_hits = wakeup.clone();
 
         search_roots_bfs(
             &roots,
@@ -369,7 +412,7 @@ pub fn spawn_search(
                         seq,
                         hits,
                     });
-                    ctx_hits.request_repaint();
+                    wakeup_hits.wake();
                 }
             },
         );
@@ -393,13 +436,13 @@ pub fn spawn_search(
             seq,
             cancelled,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     });
 }
 
 pub fn spawn_copy(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     task_id: u64,
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
@@ -410,16 +453,15 @@ pub fn spawn_copy(
     let refresh_dirs = vec![dest_dir.clone()];
     let _ = op_queue_tx().send(Box::new(move || {
         let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
+        let wakeup_prog = wakeup.clone();
         let mut last_emit = Instant::now();
         let result = copy_items(&sources, &dest_dir, policy, &cancel, |progress| {
             if last_emit.elapsed().as_millis() >= 60 {
                 last_emit = Instant::now();
                 let _ = tx_prog.send(WorkerEvent::OpProgress { task_id, progress });
-                ctx_prog.request_repaint();
+                wakeup_prog.wake();
             }
         });
-        // Exclude overwritten existing files from Undo::Created so Ctrl+Z never trashes them unexpectedly.
         let created_paths: Vec<PathBuf> = result
             .moved_or_created
             .iter()
@@ -442,14 +484,14 @@ pub fn spawn_copy(
             undo_action,
             clear_os_clipboard: false,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     }));
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_move(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     task_id: u64,
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
@@ -468,13 +510,13 @@ pub fn spawn_move(
 
     let _ = op_queue_tx().send(Box::new(move || {
         let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
+        let wakeup_prog = wakeup.clone();
         let mut last_emit = Instant::now();
         let result = move_items(&sources, &dest_dir, policy, &cancel, |progress| {
             if last_emit.elapsed().as_millis() >= 60 {
                 last_emit = Instant::now();
                 let _ = tx_prog.send(WorkerEvent::OpProgress { task_id, progress });
-                ctx_prog.request_repaint();
+                wakeup_prog.wake();
             }
         });
         let clear_os_clipboard = from_os_cut && !result.cancelled && result.errors.is_empty();
@@ -493,13 +535,13 @@ pub fn spawn_move(
             undo_action,
             clear_os_clipboard,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     }));
 }
 
 pub fn spawn_trash(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     task_id: u64,
     paths: Vec<PathBuf>,
     cancel: Arc<AtomicBool>,
@@ -514,13 +556,13 @@ pub fn spawn_trash(
 
     let _ = op_queue_tx().send(Box::new(move || {
         let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
+        let wakeup_prog = wakeup.clone();
         let mut last_emit = Instant::now();
         let result = trash_items_cancellable(&paths, &cancel, |progress| {
             if last_emit.elapsed().as_millis() >= 60 {
                 last_emit = Instant::now();
                 let _ = tx_prog.send(WorkerEvent::OpProgress { task_id, progress });
-                ctx_prog.request_repaint();
+                wakeup_prog.wake();
             }
         });
         let trashed_paths: Vec<PathBuf> = result
@@ -543,13 +585,13 @@ pub fn spawn_trash(
             undo_action,
             clear_os_clipboard: false,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     }));
 }
 
 pub fn spawn_delete_permanent(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     task_id: u64,
     paths: Vec<PathBuf>,
     cancel: Arc<AtomicBool>,
@@ -564,13 +606,13 @@ pub fn spawn_delete_permanent(
 
     let _ = op_queue_tx().send(Box::new(move || {
         let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
+        let wakeup_prog = wakeup.clone();
         let mut last_emit = Instant::now();
         let result = delete_permanent(&paths, &cancel, |progress| {
             if last_emit.elapsed().as_millis() >= 60 {
                 last_emit = Instant::now();
                 let _ = tx_prog.send(WorkerEvent::OpProgress { task_id, progress });
-                ctx_prog.request_repaint();
+                wakeup_prog.wake();
             }
         });
         let _ = tx.send(WorkerEvent::OpFinished {
@@ -581,13 +623,13 @@ pub fn spawn_delete_permanent(
             undo_action: None,
             clear_os_clipboard: false,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     }));
 }
 
 pub fn spawn_compress_zip(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     task_id: u64,
     sources: Vec<PathBuf>,
     dest_zip: PathBuf,
@@ -607,13 +649,13 @@ pub fn spawn_compress_zip(
 
     let _ = op_queue_tx().send(Box::new(move || {
         let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
+        let wakeup_prog = wakeup.clone();
         let mut last_emit = Instant::now();
         let result = compress_to_zip(&sources, &dest_zip, &cancel, |progress| {
             if last_emit.elapsed().as_millis() >= 60 {
                 last_emit = Instant::now();
                 let _ = tx_prog.send(WorkerEvent::OpProgress { task_id, progress });
-                ctx_prog.request_repaint();
+                wakeup_prog.wake();
             }
         });
         let undo_action = if !result.cancelled && result.errors.is_empty() {
@@ -631,13 +673,13 @@ pub fn spawn_compress_zip(
             undo_action,
             clear_os_clipboard: false,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     }));
 }
 
 pub fn spawn_extract_zip(
     tx: Sender<WorkerEvent>,
-    ctx: egui::Context,
+    wakeup: UiWakeup,
     task_id: u64,
     zip_path: PathBuf,
     dest_dir: PathBuf,
@@ -657,13 +699,13 @@ pub fn spawn_extract_zip(
 
     let _ = op_queue_tx().send(Box::new(move || {
         let tx_prog = tx.clone();
-        let ctx_prog = ctx.clone();
+        let wakeup_prog = wakeup.clone();
         let mut last_emit = Instant::now();
         let result = extract_zip(&zip_path, &dest_dir, &cancel, |progress| {
             if last_emit.elapsed().as_millis() >= 60 {
                 last_emit = Instant::now();
                 let _ = tx_prog.send(WorkerEvent::OpProgress { task_id, progress });
-                ctx_prog.request_repaint();
+                wakeup_prog.wake();
             }
         });
         let undo_action = if !result.cancelled && result.errors.is_empty() {
@@ -681,11 +723,11 @@ pub fn spawn_extract_zip(
             undo_action,
             clear_os_clipboard: false,
         });
-        ctx.request_repaint();
+        wakeup.wake();
     }));
 }
 
-pub fn spawn_open_item(tx: Sender<WorkerEvent>, ctx: egui::Context, path: PathBuf) {
+pub fn spawn_open_item(tx: Sender<WorkerEvent>, wakeup: UiWakeup, path: PathBuf) {
     std::thread::spawn(move || {
         if let Err(e) = open_item(&path) {
             let name = path
@@ -695,18 +737,18 @@ pub fn spawn_open_item(tx: Sender<WorkerEvent>, ctx: egui::Context, path: PathBu
             let _ = tx.send(WorkerEvent::OpenError {
                 message: format!("Cannot open '{name}': {e}"),
             });
-            ctx.request_repaint();
+            wakeup.wake();
         }
     });
 }
 
-pub fn spawn_open_with_dialog(tx: Sender<WorkerEvent>, ctx: egui::Context, path: PathBuf) {
+pub fn spawn_open_with_dialog(tx: Sender<WorkerEvent>, wakeup: UiWakeup, path: PathBuf) {
     std::thread::spawn(move || {
         if let Err(e) = open_with_dialog(&path) {
             let _ = tx.send(WorkerEvent::OpenError {
                 message: format!("Cannot open dialog: {e}"),
             });
-            ctx.request_repaint();
+            wakeup.wake();
         }
     });
 }

@@ -1,8 +1,8 @@
 1 ICON "rdir.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,1,1,0
-PRODUCTVERSION 1,1,1,0
+FILEVERSION 2,0,0,0
+PRODUCTVERSION 2,0,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,12 +15,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Kings-Bilbil\0"
       VALUE "FileDescription", "RDir - Ultra-fast Pure-Rust File Explorer\0"
-      VALUE "FileVersion", "1.1.1.0\0"
+      VALUE "FileVersion", "2.0.0.0\0"
       VALUE "InternalName", "rdir\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 Kings-Bilbil (MIT License)\0"
       VALUE "OriginalFilename", "rdir.exe\0"
       VALUE "ProductName", "RDir\0"
-      VALUE "ProductVersion", "1.1.1.0\0"
+      VALUE "ProductVersion", "2.0.0.0\0"
     END
   END
   BLOCK "VarFileInfo"

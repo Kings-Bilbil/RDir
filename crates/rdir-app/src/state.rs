@@ -8,10 +8,22 @@ use rdir_core::{
     sort_entries, FileEntry, PreviewData, SearchHit, SortKey, SortOrder, TransferProgress,
 };
 
+use crate::d2d::D2dBitmap;
+use crate::geom::Pt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneId {
     Left,
     Right,
+}
+
+impl PaneId {
+    pub fn idx(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,9 +86,7 @@ impl TabLocation {
 #[derive(Debug, Clone)]
 pub struct InlineRenameState {
     pub path: PathBuf,
-    pub text: String,
     pub is_dir: bool,
-    pub focus_requested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -99,8 +109,8 @@ pub enum PendingConflictOp {
 
 #[derive(Debug, Clone, Copy)]
 pub struct MarqueeState {
-    pub origin: egui::Pos2,
-    pub current: egui::Pos2,
+    pub origin: Pt,
+    pub current: Pt,
     pub additive: bool,
 }
 
@@ -111,7 +121,6 @@ pub struct TabState {
     pub history: Vec<TabLocation>,
     pub history_idx: usize,
     pub entries: Vec<FileEntry>,
-    /// Indices into `entries` matching the active in-memory filter.
     pub visible: Vec<usize>,
     pub filter_text: String,
     pub sort_key: SortKey,
@@ -120,11 +129,11 @@ pub struct TabState {
     pub anchor_row: Option<usize>,
     pub focused_row: Option<usize>,
     pub scroll_to_row: Option<usize>,
+    pub scroll_y: f32,
     pub loading: bool,
     pub last_load_ms: Option<f32>,
     pub error: Option<String>,
     pub edit_path_mode: bool,
-    pub path_input: String,
     pub inline_rename: Option<InlineRenameState>,
     pub marquee: Option<MarqueeState>,
     pub folder_sizes: HashMap<PathBuf, u64>,
@@ -142,7 +151,6 @@ pub struct TabState {
 
 impl TabState {
     pub fn new(id: u64, location: TabLocation, sort_key: SortKey, sort_order: SortOrder) -> Self {
-        let path_input = location.display_path();
         let loading = matches!(location, TabLocation::Dir(_));
         Self {
             id,
@@ -158,11 +166,11 @@ impl TabState {
             anchor_row: None,
             focused_row: None,
             scroll_to_row: None,
+            scroll_y: 0.0,
             loading,
             last_load_ms: None,
             error: None,
             edit_path_mode: false,
-            path_input,
             inline_rename: None,
             marquee: None,
             folder_sizes: HashMap::new(),
@@ -388,12 +396,10 @@ impl PaneState {
     }
 }
 
-/// Lazy expandable folder-tree state for the Windows 11 left navigation pane.
 pub struct NavTreeState {
     pub expanded: HashSet<PathBuf>,
     pub children: HashMap<PathBuf, Vec<(String, PathBuf)>>,
     pub loading: HashSet<PathBuf>,
-    pub quick_access_open: bool,
     pub this_pc_open: bool,
 }
 
@@ -403,17 +409,16 @@ impl Default for NavTreeState {
             expanded: HashSet::new(),
             children: HashMap::new(),
             loading: HashSet::new(),
-            quick_access_open: true,
             this_pc_open: true,
         }
     }
 }
 
-/// Bounded LRU texture cache for lazy image thumbnails in icon grid views.
+/// Bounded LRU bitmap cache for lazy image/video thumbnails in icon grid views.
 pub struct ThumbnailCache {
     max_items: usize,
     order: VecDeque<PathBuf>,
-    textures: HashMap<PathBuf, egui::TextureHandle>,
+    bitmaps: HashMap<PathBuf, D2dBitmap>,
     pub in_flight: HashSet<PathBuf>,
     pub failed: HashSet<PathBuf>,
 }
@@ -423,37 +428,37 @@ impl ThumbnailCache {
         Self {
             max_items: max_items.max(16),
             order: VecDeque::with_capacity(max_items),
-            textures: HashMap::with_capacity(max_items),
+            bitmaps: HashMap::with_capacity(max_items),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
         }
     }
 
-    pub fn get(&mut self, path: &Path) -> Option<&egui::TextureHandle> {
-        if !self.textures.contains_key(path) {
+    pub fn get(&mut self, path: &Path) -> Option<&D2dBitmap> {
+        if !self.bitmaps.contains_key(path) {
             return None;
         }
         if self.order.back().map(|p| p.as_path()) != Some(path) {
             self.order.retain(|p| p.as_path() != path);
             self.order.push_back(path.to_path_buf());
         }
-        self.textures.get(path)
+        self.bitmaps.get(path)
     }
 
-    pub fn insert(&mut self, path: PathBuf, tex: egui::TextureHandle) {
+    pub fn insert(&mut self, path: PathBuf, bmp: D2dBitmap) {
         self.in_flight.remove(&path);
-        if self.textures.contains_key(&path) {
+        if self.bitmaps.contains_key(&path) {
             self.order.retain(|p| p != &path);
         }
-        while self.textures.len() >= self.max_items {
+        while self.bitmaps.len() >= self.max_items {
             if let Some(oldest) = self.order.pop_front() {
-                self.textures.remove(&oldest);
+                self.bitmaps.remove(&oldest);
             } else {
                 break;
             }
         }
         self.order.push_back(path.clone());
-        self.textures.insert(path, tex);
+        self.bitmaps.insert(path, bmp);
     }
 
     pub fn mark_failed(&mut self, path: PathBuf) {
@@ -465,15 +470,13 @@ impl ThumbnailCache {
     }
 
     pub fn clear(&mut self) {
-        self.textures.clear();
+        self.bitmaps.clear();
         self.order.clear();
         self.in_flight.clear();
         self.failed.clear();
     }
 }
 
-/// Returns the cache key for native OS shell icons, or `None` for directories
-/// (which keep the Fluent amber folder icon).
 pub fn shell_icon_cache_key(entry: &FileEntry) -> Option<String> {
     if entry.is_dir() {
         return None;
@@ -490,11 +493,11 @@ pub fn shell_icon_cache_key(entry: &FileEntry) -> Option<String> {
     }
 }
 
-/// Bounded LRU texture cache for native Windows Shell icons (`.lnk`, `.exe`, file types).
+/// Bounded LRU bitmap cache for native Windows Shell icons (`.lnk`, `.exe`, file types).
 pub struct ShellIconCache {
     max_items: usize,
     order: VecDeque<(String, bool)>,
-    textures: HashMap<(String, bool), egui::TextureHandle>,
+    bitmaps: HashMap<(String, bool), D2dBitmap>,
     pub in_flight: HashSet<(String, bool)>,
     pub failed: HashSet<(String, bool)>,
 }
@@ -504,39 +507,39 @@ impl ShellIconCache {
         Self {
             max_items: max_items.max(32),
             order: VecDeque::with_capacity(max_items),
-            textures: HashMap::with_capacity(max_items),
+            bitmaps: HashMap::with_capacity(max_items),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
         }
     }
 
-    pub fn get(&mut self, cache_key: &str, large: bool) -> Option<&egui::TextureHandle> {
+    pub fn get(&mut self, cache_key: &str, large: bool) -> Option<&D2dBitmap> {
         let key = (cache_key.to_owned(), large);
-        if !self.textures.contains_key(&key) {
+        if !self.bitmaps.contains_key(&key) {
             return None;
         }
         if self.order.back() != Some(&key) {
             self.order.retain(|k| k != &key);
             self.order.push_back(key.clone());
         }
-        self.textures.get(&key)
+        self.bitmaps.get(&key)
     }
 
-    pub fn insert(&mut self, cache_key: String, large: bool, tex: egui::TextureHandle) {
+    pub fn insert(&mut self, cache_key: String, large: bool, bmp: D2dBitmap) {
         let key = (cache_key, large);
         self.in_flight.remove(&key);
-        if self.textures.contains_key(&key) {
+        if self.bitmaps.contains_key(&key) {
             self.order.retain(|k| k != &key);
         }
-        while self.textures.len() >= self.max_items {
+        while self.bitmaps.len() >= self.max_items {
             if let Some(oldest) = self.order.pop_front() {
-                self.textures.remove(&oldest);
+                self.bitmaps.remove(&oldest);
             } else {
                 break;
             }
         }
         self.order.push_back(key.clone());
-        self.textures.insert(key, tex);
+        self.bitmaps.insert(key, bmp);
     }
 
     pub fn mark_failed(&mut self, cache_key: String, large: bool) {
@@ -550,7 +553,7 @@ impl ShellIconCache {
 
     #[allow(dead_code)]
     pub fn clear(&mut self) {
-        self.textures.clear();
+        self.bitmaps.clear();
         self.order.clear();
         self.in_flight.clear();
         self.failed.clear();
@@ -561,11 +564,9 @@ impl ShellIconCache {
 pub enum DialogKind {
     NewFolder {
         parent: PathBuf,
-        name: String,
     },
     NewFile {
         parent: PathBuf,
-        name: String,
     },
     ConfirmTrash {
         paths: Vec<PathBuf>,
@@ -621,7 +622,7 @@ pub struct PreviewState {
     pub path: Option<PathBuf>,
     pub loading: bool,
     pub data: PreviewData,
-    pub texture: Option<(PathBuf, egui::TextureHandle)>,
+    pub bitmap: Option<(PathBuf, D2dBitmap)>,
     pub seq: u64,
 }
 
@@ -631,7 +632,7 @@ impl Default for PreviewState {
             path: None,
             loading: false,
             data: PreviewData::None,
-            texture: None,
+            bitmap: None,
             seq: 0,
         }
     }

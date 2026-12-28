@@ -26,7 +26,6 @@ fn main() {
     println!("cargo:rerun-if-changed=rdir.rc");
     println!("cargo:rerun-if-changed=rdir_msvc.rc");
     println!("cargo:rerun-if-changed=rdir.ico");
-    println!("cargo:rerun-if-changed=rdir_icon_64.png");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
