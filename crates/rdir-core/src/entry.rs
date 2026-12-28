@@ -167,9 +167,11 @@ pub fn classify_extension(kind: EntryKind, ext: &str) -> FileCategory {
         "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "env" | "csv" | "tsv"
         | "rtf" | "gitignore" | "license" => FileCategory::Text,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tiff" | "tif"
-        | "avif" | "heic" => FileCategory::Image,
+        | "avif" | "heic" | "heif" | "jfif" | "jxl" | "psd" | "raw" | "cr2" | "cr3" | "nef"
+        | "arw" | "dng" | "orf" | "rw2" => FileCategory::Image,
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "wma" | "opus" => FileCategory::Audio,
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" => FileCategory::Video,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp"
+        | "mts" | "m2ts" | "ogv" | "asf" | "vob" => FileCategory::Video,
         "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" => {
             FileCategory::Archive
         }

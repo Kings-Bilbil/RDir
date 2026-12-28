@@ -1039,7 +1039,7 @@ fn render_icon_grid_view(
     let mut row_rects: Vec<(PathBuf, Rect)> = Vec::new();
     let mut any_row_hit = false;
     let active_drag = app.dragging_paths.clone();
-    let max_thumb_dim = (icon_dim * 1.5).ceil() as u32;
+    let max_thumb_dim = (icon_dim * 2.0).ceil().clamp(192.0, 256.0) as u32;
 
     let mut scroll_area = ScrollArea::vertical()
         .id_salt(("w11_grid_rows", pane as u8))
@@ -1133,9 +1133,7 @@ fn render_icon_grid_view(
                         Vec2::splat(icon_dim),
                     );
                     let mut drew_thumb = false;
-                    if entry.category == FileCategory::Image
-                        && !matches!(entry.ext.as_str(), "svg" | "heic" | "avif")
-                    {
+                    if !entry.is_dir() && rdir_core::is_thumbnail_ext(&entry.ext) {
                         if let Some(tex) = app.thumbnails.get(&entry.path) {
                             let ts = tex.resolution_vec2();
                             let scale = (icon_dim / ts.x.max(1.0))
@@ -1154,35 +1152,64 @@ fn render_icon_grid_view(
                                 Stroke::new(1.0, p.border),
                                 StrokeKind::Inside,
                             );
+                            if entry.category == FileCategory::Video {
+                                let badge_s =
+                                    (dst.width().min(dst.height()) * 0.28).clamp(14.0, 24.0);
+                                let center = Pos2::new(
+                                    dst.right() - badge_s * 0.58,
+                                    dst.bottom() - badge_s * 0.58,
+                                );
+                                ui.painter().circle_filled(
+                                    center,
+                                    badge_s * 0.5,
+                                    Color32::from_black_alpha(170),
+                                );
+                                let tr = badge_s * 0.22;
+                                let tri = vec![
+                                    Pos2::new(center.x - tr * 0.65, center.y - tr),
+                                    Pos2::new(center.x + tr * 1.15, center.y),
+                                    Pos2::new(center.x - tr * 0.65, center.y + tr),
+                                ];
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    tri,
+                                    Color32::WHITE,
+                                    Stroke::NONE,
+                                ));
+                            }
                             drew_thumb = true;
                         } else if !app.thumbnails.in_flight.contains(&entry.path)
                             && !app.thumbnails.failed.contains(&entry.path)
-                            && app.thumbnails.in_flight.len() + thumb_requests.len() < 6
+                            && app.thumbnails.in_flight.len() + thumb_requests.len() < 8
                         {
                             thumb_requests.push(entry.path.clone());
                         }
-                    } else if let Some(cache_key) = shell_icon_cache_key(&entry) {
-                        if let Some(tex) = app.shell_icons.get(&cache_key, true) {
-                            let ts = tex.resolution_vec2();
-                            let scale = (icon_dim / ts.x.max(1.0)).min(icon_dim / ts.y.max(1.0));
-                            let dst = Rect::from_center_size(icon_rect.center(), ts * scale);
-                            ui.painter().image(
-                                tex.id(),
-                                dst,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            if entry.category == FileCategory::Shortcut {
-                                paint_shortcut_badge(ui.painter(), dst);
-                            }
-                            drew_thumb = true;
-                        } else {
-                            let k = (cache_key.clone(), true);
-                            if !app.shell_icons.in_flight.contains(&k)
-                                && !app.shell_icons.failed.contains(&k)
-                                && app.shell_icons.in_flight.len() + shell_icon_requests.len() < 12
-                            {
-                                shell_icon_requests.push((cache_key, entry.path.clone()));
+                    }
+                    if !drew_thumb {
+                        if let Some(cache_key) = shell_icon_cache_key(&entry) {
+                            if let Some(tex) = app.shell_icons.get(&cache_key, true) {
+                                let ts = tex.resolution_vec2();
+                                let scale =
+                                    (icon_dim / ts.x.max(1.0)).min(icon_dim / ts.y.max(1.0));
+                                let dst = Rect::from_center_size(icon_rect.center(), ts * scale);
+                                ui.painter().image(
+                                    tex.id(),
+                                    dst,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                                if entry.category == FileCategory::Shortcut {
+                                    paint_shortcut_badge(ui.painter(), dst);
+                                }
+                                drew_thumb = true;
+                            } else {
+                                let k = (cache_key.clone(), true);
+                                if !app.shell_icons.in_flight.contains(&k)
+                                    && !app.shell_icons.failed.contains(&k)
+                                    && app.shell_icons.in_flight.len() + shell_icon_requests.len()
+                                        < 12
+                                {
+                                    shell_icon_requests.push((cache_key, entry.path.clone()));
+                                }
                             }
                         }
                     }
@@ -1325,10 +1352,10 @@ fn handle_entry_interactions(
     if resp.secondary_clicked() {
         deferred.right_clicked_row = Some((row_idx, entry.path.clone()));
     }
-    if resp.drag_started() {
+    if resp.dragged() && active_drag.is_none() && ui.input(|i| i.pointer.primary_down()) {
         let drag_ok = ui.input(|i| {
             if let (Some(orig), Some(cur)) = (i.pointer.press_origin(), i.pointer.hover_pos()) {
-                orig.distance(cur) >= 8.0
+                orig.distance(cur) >= 6.0
             } else {
                 false
             }
@@ -1990,13 +2017,18 @@ pub fn render_preview_pane(app: &mut RDirApp, ui: &mut egui::Ui, ctx: &egui::Con
             total_size,
             ..
         } => {
-            ui.label(
-                egui::RichText::new(format!(
+            let meta_label = if *src_width > 0 && *src_height > 0 {
+                format!(
                     "{src_width} × {src_height}  •  {}",
                     format_size(*total_size)
-                ))
-                .size(11.5)
-                .color(p.text_secondary),
+                )
+            } else {
+                format_size(*total_size)
+            };
+            ui.label(
+                egui::RichText::new(meta_label)
+                    .size(11.5)
+                    .color(p.text_secondary),
             );
             ui.add_space(8.0);
             if let Some((ref tex_path, ref tex)) = app.preview.texture {
@@ -2225,6 +2257,8 @@ fn render_inline_search_view(
     let mut cut_clip_paths: Option<Vec<PathBuf>> = None;
     let mut trash_paths: Option<Vec<PathBuf>> = None;
     let mut props_entry: Option<FileEntry> = None;
+    let mut start_drag: Option<Vec<PathBuf>> = None;
+    let active_drag = app.dragging_paths.clone();
 
     let mut scroll_area = ScrollArea::vertical()
         .id_salt(("w11_inline_search_rows", pane as u8))
@@ -2245,8 +2279,10 @@ fn render_inline_search_view(
             };
             let entry = &hit.entry;
             let selected = app.pane(pane).tab().selected.contains(&entry.path);
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), row_height),
+                Sense::click_and_drag(),
+            );
             let row_hovered =
                 resp.hovered() || (ui.rect_contains_pointer(rect) && !ctx.any_popup_open());
 
@@ -2385,6 +2421,25 @@ fn render_inline_search_view(
             if resp.secondary_clicked() {
                 right_clicked_row = Some((row_idx, entry.path.clone()));
             }
+            if resp.dragged() && active_drag.is_none() && ui.input(|i| i.pointer.primary_down()) {
+                let drag_ok = ui.input(|i| {
+                    if let (Some(orig), Some(cur)) =
+                        (i.pointer.press_origin(), i.pointer.hover_pos())
+                    {
+                        orig.distance(cur) >= 6.0
+                    } else {
+                        false
+                    }
+                });
+                if drag_ok {
+                    let paths = if selected {
+                        app.pane(pane).tab().selected_paths_ordered()
+                    } else {
+                        vec![entry.path.clone()]
+                    };
+                    start_drag = Some(paths);
+                }
+            }
 
             let entry_clone = entry.clone();
             let sel_paths = if selected {
@@ -2497,6 +2552,9 @@ fn render_inline_search_view(
         tab.focused_row = Some(row_idx);
     }
 
+    if let Some(paths) = start_drag {
+        app.dragging_paths = Some(paths);
+    }
     if stop_search {
         app.stop_tab_search(pane);
     }
@@ -3196,7 +3254,7 @@ pub fn render_dialogs(app: &mut RDirApp, ctx: &egui::Context, p: &Palette) {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.heading("RDir v1.0.0");
+                    ui.heading(concat!("RDir v", env!("CARGO_PKG_VERSION")));
                     ui.label(
                         egui::RichText::new("Created by Kings-Bilbil")
                             .strong()

@@ -2,7 +2,7 @@
   <img src="docs/media/rdir-logo.png" alt="RDir Logo" width="128" />
 </p>
 
-<h1 align="center">RDir v1.0</h1>
+<h1 align="center">RDir v1.1</h1>
 
 **RDir** is an ultra-fast, lightweight, open-source file explorer written in **pure Rust** (`eframe`/`egui` with native DirectX 12 `wgpu` on Windows — no WebView, no Electron, no background bloat), featuring a **Windows 11 File Explorer (Fluent)** interface designed for daily use.
 
@@ -121,14 +121,14 @@ RDir goes beyond the stock Windows File Explorer with three integrated productiv
 - **Command Palette (`Ctrl+K`):** Instant keyboard-driven launcher for switching views, toggling Dual-Pane / Preview / Theme / Hidden items, creating files or folders, jumping to Home or This PC, compressing to ZIP, opening a terminal here, and running Undo/Redo — navigate with `↑` / `↓`, execute with `Enter`, close with `Esc`.
 
 ### Daily-Driver File Operations
-- **Native Windows Clipboard (`CF_HDROP`):** `Ctrl+C` / `Ctrl+X` / `Ctrl+V` works seamlessly between RDir, Windows File Explorer, Desktop, and other apps.
+- **Native Windows Clipboard (`CF_HDROP`) & Outbound Drag & Drop:** `Ctrl+C` / `Ctrl+X` / `Ctrl+V` works seamlessly between RDir, Windows File Explorer, Desktop, and other apps, and you can drag files directly from RDir into external apps (such as WhatsApp, browsers, Desktop, or Windows File Explorer) via native Windows Shell `SHDoDragDrop`.
 - **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`):** Supports Rename, Move, Create/Copy, and Recycle Bin Delete/Restore (up to 50 steps) without overwriting newly created files.
 - **Built-in Pure-Rust ZIP:** *Compress to ZIP file* and *Extract All...* with progress bar, cancellation, zip-slip protection, entry-count limit, and single/cumulative zip-bomb guards.
 - **Conflict Resolution Dialog:** *Replace*, *Keep both (auto-rename)*, or *Skip* for duplicate names (including intra-batch duplicates from Search results).
 - **Natural Sorting:** Orders numbered filenames logically (`img2.jpg` before `img10.jpg`).
 - **Smart Inline Rename (`F2`):** Selects only the filename stem, warns before changing file extensions, and blocks Windows reserved names (`CON`, `NUL`, `COM1..9`, `LPT1..9`).
-- **Native Shell Icons & "Open with...":** Renders authentic Windows application/shortcut icons (with safe offline probing for risky shortcuts and non-allowlisted extensions) and invokes native `SHOpenWithDialog` off the UI thread.
-- **Virtualized Views:** `Details`, `Compact`, `Medium icons`, `Large icons`, and `Extra large icons` with lazy LRU-cached image thumbnails, resizable columns, marquee/lasso selection, and **type-ahead quick jump**.
+- **Native Shell Icons, Video/Media Thumbnails & "Open with...":** Renders authentic Windows Shell thumbnails for videos, extended image formats, PDFs, and audio cover art (`IShellItemImageFactory`), high-resolution file-type icons with Fluent category fallbacks instead of blank white paper (with safe offline probing for risky shortcuts and non-allowlisted extensions, and no probing on UNC/network paths), and invokes native `SHOpenWithDialog` off the UI thread.
+- **Virtualized Views:** `Details`, `Compact`, `Medium icons`, `Large icons`, and `Extra large icons` with lazy LRU-cached image and media thumbnails, resizable columns, marquee/lasso selection, and **type-ahead quick jump**.
 
 ### Limitations vs. Built-in Windows Explorer
 Windows does not offer an official "Default File Explorer" setting like browsers do, so Windows Explorer (`explorer.exe`) remains responsible for the Desktop, Taskbar, Recycle Bin management UI, Control Panel, MTP phone connections, third-party right-click shell extensions, and app *Open / Save As* dialogs. RDir runs cleanly alongside it as your primary file manager.

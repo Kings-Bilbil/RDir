@@ -93,32 +93,40 @@ fn decode_image_bounded(path: &Path) -> Result<image::DynamicImage, String> {
 }
 
 pub fn load_thumbnail(path: &Path, max_dim: u32) -> Option<ThumbnailData> {
+    if crate::platform::is_unc_path(path) {
+        return None;
+    }
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if !matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
-    ) {
+    let is_fast = crate::shell_icon::is_fast_image_thumb_ext(&ext);
+    let is_shell = crate::shell_icon::is_shell_thumbnail_ext(&ext);
+    if !is_fast && !is_shell {
         return None;
     }
     let meta = is_safe_local_regular_file(path).ok()?;
-    if meta.len() > MAX_THUMB_FILE_BYTES {
-        return None;
+    if is_fast {
+        if meta.len() <= MAX_THUMB_FILE_BYTES {
+            if let Ok(img) = decode_image_bounded(path) {
+                let thumb = if img.width() > max_dim || img.height() > max_dim {
+                    img.thumbnail(max_dim, max_dim)
+                } else {
+                    img
+                };
+                let rgba = thumb.to_rgba8();
+                return Some(ThumbnailData {
+                    width: rgba.width() as usize,
+                    height: rgba.height() as usize,
+                    rgba: rgba.into_raw(),
+                });
+            }
+        }
+        return crate::shell_icon::load_shell_thumbnail(path, max_dim);
     }
-    let img = decode_image_bounded(path).ok()?;
-    let thumb = if img.width() > max_dim || img.height() > max_dim {
-        img.thumbnail(max_dim, max_dim)
-    } else {
-        img
-    };
-    let rgba = thumb.to_rgba8();
-    Some(ThumbnailData {
-        width: rgba.width() as usize,
-        height: rgba.height() as usize,
-        rgba: rgba.into_raw(),
-    })
+    // Videos and other shell-handled formats can be far larger than MAX_THUMB_FILE_BYTES
+    // because the OS thumbnail provider reads only headers + a single keyframe.
+    crate::shell_icon::load_shell_thumbnail(path, max_dim)
 }
 
 fn cap_preview_text(raw: &str) -> (String, bool) {
@@ -215,6 +223,19 @@ pub fn load_preview(path: &Path) -> PreviewData {
                 };
             }
             Err(e) => return PreviewData::Error(format!("Image decode error: {e}")),
+        }
+    }
+
+    if matches!(category, FileCategory::Video | FileCategory::Image) || ext == "pdf" {
+        if let Some(thumb) = crate::shell_icon::load_shell_thumbnail(path, MAX_THUMB_DIM) {
+            return PreviewData::Image {
+                width: thumb.width,
+                height: thumb.height,
+                rgba: thumb.rgba,
+                src_width: 0,
+                src_height: 0,
+                total_size,
+            };
         }
     }
 

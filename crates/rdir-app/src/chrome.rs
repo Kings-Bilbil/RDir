@@ -499,26 +499,13 @@ pub fn render_nav_address_bar(
                                                 );
                                             }
                                             TabLocation::Dir(dir) => {
-                                                let pc_resp = ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new("This PC")
-                                                            .color(p.text_secondary)
-                                                            .size(12.5),
-                                                    )
-                                                    .sense(Sense::click()),
-                                                );
-                                                if pc_resp.hovered() {
-                                                    ui.painter().rect_filled(
-                                                        pc_resp.rect.expand2(Vec2::new(3.0, 2.0)),
-                                                        CornerRadius::same(3),
-                                                        p.bg_address_hover,
-                                                    );
-                                                }
+                                                let pc_resp =
+                                                    breadcrumb_btn(ui, "This PC", false, p);
                                                 if pc_resp.clicked() {
                                                     nav_target = Some(TabLocation::ThisPc);
                                                 }
 
-                                                let segments = build_breadcrumbs(dir);
+                                                let segments = build_breadcrumbs(dir, &app.drives);
                                                 for (idx, (label, seg_path)) in
                                                     segments.iter().enumerate()
                                                 {
@@ -533,29 +520,10 @@ pub fn render_nav_address_bar(
                                                         p.text_muted,
                                                     );
                                                     let is_last = idx + 1 == segments.len();
-                                                    let r = ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(
-                                                                rdir_core::sanitize_display_name(
-                                                                    label,
-                                                                ),
-                                                            )
-                                                            .color(if is_last {
-                                                                p.text_primary
-                                                            } else {
-                                                                p.text_secondary
-                                                            })
-                                                            .size(12.5),
-                                                        )
-                                                        .sense(Sense::click()),
-                                                    );
-                                                    if r.hovered() {
-                                                        ui.painter().rect_filled(
-                                                            r.rect.expand2(Vec2::new(3.0, 2.0)),
-                                                            CornerRadius::same(3),
-                                                            p.bg_address_hover,
-                                                        );
-                                                    }
+                                                    let display =
+                                                        rdir_core::sanitize_display_name(label);
+                                                    let r =
+                                                        breadcrumb_btn(ui, &display, is_last, p);
                                                     if r.clicked() {
                                                         nav_target = Some(TabLocation::Dir(
                                                             seg_path.clone(),
@@ -1335,7 +1303,63 @@ pub fn menu_item(
     resp.clicked()
 }
 
-fn build_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+fn breadcrumb_btn(ui: &mut egui::Ui, label: &str, is_current: bool, p: &Palette) -> egui::Response {
+    let font = egui::FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), p.text_primary);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 12.0, 22.0), Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let resp = if hovered {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    // Paint background pill FIRST so the text stays crisp and unblurred on top.
+    if pressed {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_row_selected);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, p.bg_row_selected_border),
+            StrokeKind::Inside,
+        );
+    } else if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.bg_address_hover);
+        let hairline = if p.bg_content.r() < 128 {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 24)
+        };
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, hairline),
+            StrokeKind::Inside,
+        );
+    }
+
+    let fg = if is_current || hovered || pressed {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    resp
+}
+
+fn build_breadcrumbs(path: &Path, drives: &[rdir_core::DriveInfo]) -> Vec<(String, PathBuf)> {
     let mut parts = Vec::new();
     let mut acc = PathBuf::new();
     for comp in path.components() {
@@ -1344,7 +1368,24 @@ fn build_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
         if label == "\\" || label == "/" {
             continue;
         }
-        parts.push((label, acc.clone()));
+        let b = label.as_bytes();
+        let is_drive_prefix = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+        if is_drive_prefix {
+            let root_path = PathBuf::from(format!("{label}\\"));
+            let display = drives
+                .iter()
+                .find(|d| {
+                    let dr = d.root.to_string_lossy();
+                    dr.len() >= 2
+                        && dr.as_bytes()[0].eq_ignore_ascii_case(&b[0])
+                        && dr.as_bytes()[1] == b':'
+                })
+                .map(|d| d.display_name())
+                .unwrap_or_else(|| label.clone());
+            parts.push((display, root_path));
+        } else {
+            parts.push((label, acc.clone()));
+        }
     }
     if parts.is_empty() {
         parts.push((path.to_string_lossy().into_owned(), path.to_path_buf()));
@@ -1359,4 +1400,29 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
     }
     let head: String = s.chars().take(max_chars - 1).collect();
     format!("{head}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breadcrumbs_use_drive_root_backslash_and_drive_label() {
+        let drives = vec![rdir_core::DriveInfo {
+            root: PathBuf::from(r"E:\"),
+            label: String::from("Data"),
+            fs_name: String::from("NTFS"),
+            total_bytes: 0,
+            free_bytes: 0,
+            kind: rdir_core::DriveKind::Fixed,
+        }];
+        let crumbs = build_breadcrumbs(Path::new(r"E:\Nabil"), &drives);
+        assert_eq!(
+            crumbs,
+            vec![
+                (String::from("Data (E:)"), PathBuf::from(r"E:\")),
+                (String::from("Nabil"), PathBuf::from(r"E:\Nabil")),
+            ]
+        );
+    }
 }

@@ -146,6 +146,36 @@ pub fn is_removable_or_network_path(path: &Path) -> bool {
     is_unc_path(path)
 }
 
+/// Returns `true` if `path` resides on a UNC/network share or a mapped network drive (`DRIVE_REMOTE`).
+/// Unlike [`is_removable_or_network_path`], local USB flash drives (`DRIVE_REMOVABLE`) return `false`
+/// so local removable media can still generate shell thumbnails.
+#[cfg(windows)]
+pub fn is_network_drive_path(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    const DRIVE_REMOTE: u32 = 4;
+
+    if is_unc_path(path) {
+        return true;
+    }
+    let normalized = normalize_shell_path(path)
+        .to_string_lossy()
+        .replace('/', "\\");
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let root_w: Vec<u16> = format!("{drive}:\\\0").encode_utf16().collect();
+        let dt = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        return dt == DRIVE_REMOTE;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_network_drive_path(path: &Path) -> bool {
+    is_unc_path(path)
+}
+
 /// Inspects a `.lnk` or `.url` shortcut for remote UNC/URI references (`\\`, `http://`, `https://`,
 /// `ftp://`, `file://`, `search-ms:`, `ms-msdt:`) in ASCII or UTF-16LE form.
 /// Fails safe (returns `true`) if the file is non-regular, unreadable, or larger than 64 KiB.

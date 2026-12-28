@@ -58,6 +58,7 @@ pub struct RDirApp {
     pub active_tasks: Vec<ActiveTask>,
     pub toast: Option<Toast>,
     pub dragging_paths: Option<Vec<PathBuf>>,
+    pub recent_outbound_drag: Option<(Vec<PathBuf>, Instant)>,
     pub focus_path_bar: bool,
     pub focus_filter_bar: bool,
     pub next_tab_id: u64,
@@ -94,21 +95,9 @@ impl RDirApp {
                 TabLocation::Home
             } else if arg.is_dir() {
                 TabLocation::Dir(arg)
-            } else if let Some(last) = config
-                .last_dir
-                .clone()
-                .filter(|p| !is_unc_path(p) && p.is_dir())
-            {
-                TabLocation::Dir(last)
             } else {
                 TabLocation::Home
             }
-        } else if let Some(last) = config
-            .last_dir
-            .clone()
-            .filter(|p| !is_unc_path(p) && p.is_dir())
-        {
-            TabLocation::Dir(last)
         } else {
             TabLocation::Home
         };
@@ -149,6 +138,7 @@ impl RDirApp {
             active_tasks: Vec::new(),
             toast: None,
             dragging_paths: None,
+            recent_outbound_drag: None,
             focus_path_bar: false,
             focus_filter_bar: false,
             next_tab_id: 3,
@@ -1820,6 +1810,16 @@ impl RDirApp {
             .map(|f| f.path().to_path_buf())
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
+        if let Some((recent_srcs, when)) = self.recent_outbound_drag.clone() {
+            if when.elapsed() > Duration::from_millis(600) {
+                self.recent_outbound_drag = None;
+            } else if sources == recent_srcs
+                && sources.iter().all(|s| s.parent() == Some(dest.as_path()))
+            {
+                self.recent_outbound_drag = None;
+                return;
+            }
+        }
         if !sources.is_empty() {
             if sources.iter().any(|p| is_unc_path(p)) || is_unc_path(&dest) {
                 self.open_dialog(DialogKind::ConfirmUncTransfer {
@@ -2533,6 +2533,45 @@ impl eframe::App for RDirApp {
                 egui::Stroke::new(1.0, palette.border),
                 egui::StrokeKind::Inside,
             );
+        }
+
+        // Hand off to native OLE drag-and-drop when dragging outside RDir windows.
+        if self.dragging_paths.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(32));
+            if rdir_core::is_primary_mouse_down() && rdir_core::is_cursor_outside_own_windows() {
+                if let Some(paths) = self.dragging_paths.take() {
+                    match rdir_core::start_external_file_drag(&paths) {
+                        Ok(outcome) => {
+                            self.recent_outbound_drag = Some((paths.clone(), Instant::now()));
+                            if matches!(
+                                outcome,
+                                rdir_core::ExternalDragOutcome::DroppedMove
+                                    | rdir_core::ExternalDragOutcome::DroppedOther
+                            ) {
+                                let mut parents: Vec<PathBuf> = paths
+                                    .iter()
+                                    .filter_map(|p| p.parent().map(|pp| pp.to_path_buf()))
+                                    .collect();
+                                parents.sort();
+                                parents.dedup();
+                                for parent in parents {
+                                    self.refresh_dir_if_visible(&parent, &ctx);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.notify(format!("Drag and drop failed: {e}"), true);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if let Some((_, when)) = &self.recent_outbound_drag {
+            if when.elapsed() > Duration::from_millis(600) {
+                self.recent_outbound_drag = None;
+            }
         }
 
         if self.dragging_paths.is_some() && !ctx.input(|i| i.pointer.any_down()) {

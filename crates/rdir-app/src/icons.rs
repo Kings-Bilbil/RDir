@@ -212,6 +212,127 @@ pub fn paint_entry_icon(painter: &Painter, rect: Rect, category: FileCategory, p
                 st,
             );
         }
+        FileCategory::Video => {
+            painter.rect_filled(em, CornerRadius::same(rad), Color32::from_rgb(122, 88, 224));
+            let tc = em.center();
+            let tr = em.height().min(em.width()) * 0.28;
+            let tri = vec![
+                Pos2::new(tc.x - tr * 0.72, tc.y - tr * 0.90),
+                Pos2::new(tc.x + tr * 1.05, tc.y),
+                Pos2::new(tc.x - tr * 0.72, tc.y + tr * 0.90),
+            ];
+            painter.add(Shape::convex_polygon(
+                tri,
+                Color32::from_rgb(248, 250, 255),
+                Stroke::NONE,
+            ));
+        }
+        FileCategory::Audio => {
+            let pink = Color32::from_rgb(228, 86, 148);
+            let sw = (s * 0.065).clamp(1.1, 2.4);
+            let st = Stroke::new(sw, pink);
+            let x1 = em.left() + em.width() * 0.28;
+            let x2 = em.right() - em.width() * 0.20;
+            let y_top = em.top() + em.height() * 0.14;
+            let y_bot = em.bottom() - em.height() * 0.20;
+            painter.line_segment(
+                [
+                    Pos2::new(x1, y_top + em.height() * 0.14),
+                    Pos2::new(x1, y_bot),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(x2, y_top),
+                    Pos2::new(x2, y_bot - em.height() * 0.14),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(x1, y_top + em.height() * 0.14),
+                    Pos2::new(x2, y_top),
+                ],
+                st,
+            );
+            let nr = (em.height() * 0.16).max(1.3);
+            painter.circle_filled(Pos2::new(x1 - nr * 0.45, y_bot), nr, pink);
+            painter.circle_filled(
+                Pos2::new(x2 - nr * 0.45, y_bot - em.height() * 0.14),
+                nr,
+                pink,
+            );
+        }
+        FileCategory::Document => {
+            let bar_h = (s * 0.075).clamp(1.2, 3.0);
+            let banner = Rect::from_min_size(
+                Pos2::new(em.left(), em.top()),
+                Vec2::new(em.width(), em.height() * 0.36),
+            );
+            painter.rect_filled(banner, CornerRadius::same(rad.max(1)), accent);
+            let muted = Color32::from_rgb(138, 148, 164);
+            let l1 = Rect::from_min_size(
+                Pos2::new(em.left(), banner.bottom() + bar_h * 0.9),
+                Vec2::new(em.width(), bar_h),
+            );
+            let l2 = Rect::from_min_size(
+                Pos2::new(em.left(), l1.bottom() + bar_h * 0.9),
+                Vec2::new(em.width() * 0.72, bar_h),
+            );
+            painter.rect_filled(l1, CornerRadius::same(1), muted);
+            painter.rect_filled(l2, CornerRadius::same(1), muted);
+        }
+        FileCategory::Script => {
+            painter.rect_filled(em, CornerRadius::same(rad), Color32::from_rgb(42, 48, 58));
+            let st = Stroke::new((s * 0.055).clamp(1.0, 2.0), Color32::from_rgb(246, 178, 86));
+            let cy = em.center().y;
+            let px = em.left() + em.width() * 0.20;
+            let dy = em.height() * 0.22;
+            painter.line_segment(
+                [
+                    Pos2::new(px, cy - dy),
+                    Pos2::new(px + em.width() * 0.20, cy),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(px + em.width() * 0.20, cy),
+                    Pos2::new(px, cy + dy),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(em.left() + em.width() * 0.50, cy + dy),
+                    Pos2::new(em.right() - em.width() * 0.16, cy + dy),
+                ],
+                st,
+            );
+        }
+        FileCategory::Executable => {
+            painter.rect_filled(
+                em,
+                CornerRadius::same(rad),
+                Color32::from_rgb(228, 236, 240),
+            );
+            painter.rect_stroke(
+                em,
+                CornerRadius::same(rad),
+                Stroke::new((s * 0.03).clamp(0.8, 1.3), Color32::from_rgb(92, 118, 112)),
+                StrokeKind::Inside,
+            );
+            let title_h = (em.height() * 0.30).max(2.5);
+            let title = Rect::from_min_size(em.min, Vec2::new(em.width(), title_h));
+            painter.rect_filled(title, CornerRadius::same(rad), accent);
+            let dot_r = (title_h * 0.16).max(0.8);
+            painter.circle_filled(
+                Pos2::new(title.right() - title_h * 0.45, title.center().y),
+                dot_r,
+                Color32::WHITE,
+            );
+        }
         _ => {
             let bar_h = (s * 0.075).clamp(1.2, 3.0);
             let band = Rect::from_min_size(

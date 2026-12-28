@@ -8,6 +8,7 @@ pub mod archive;
 pub mod cache;
 pub mod clipboard;
 pub mod config;
+pub mod drag_drop;
 pub mod drives;
 pub mod entry;
 pub mod listing;
@@ -27,6 +28,10 @@ pub use clipboard::{
     OsClipboardFiles, OsClipboardMode,
 };
 pub use config::{AppConfig, ViewMode};
+pub use drag_drop::{
+    is_cursor_outside_own_windows, is_primary_mouse_down, start_external_file_drag,
+    ExternalDragOutcome,
+};
 pub use drives::{list_drives, DriveInfo, DriveKind};
 pub use entry::{
     format_size, format_timestamp, natural_cmp, sanitize_display_name, sort_entries, EntryKind,
@@ -41,9 +46,9 @@ pub use ops::{
 };
 pub use platform::{
     allow_foreground_activation, copy_zone_identifier, harden_dll_search_order, has_internet_motw,
-    is_removable_or_network_path, is_unc_path, open_item, open_terminal_in, open_with_dialog,
-    quick_access_dirs, shortcut_has_remote_reference, windows_fonts_dir, windows_system_dir,
-    QuickAccess,
+    is_network_drive_path, is_removable_or_network_path, is_unc_path, open_item, open_terminal_in,
+    open_with_dialog, quick_access_dirs, shortcut_has_remote_reference, windows_fonts_dir,
+    windows_system_dir, QuickAccess,
 };
 pub use preview::{
     decode_png_rgba, is_safe_local_regular_file, load_preview, load_thumbnail, PreviewData,
@@ -53,7 +58,10 @@ pub use search::{
     deduplicate_roots, is_content_indexed_dir, search_recursive, search_roots_bfs, SearchHit,
     SearchMatchKind,
 };
-pub use shell_icon::load_shell_icon;
+pub use shell_icon::{
+    is_fast_image_thumb_ext, is_shell_thumbnail_ext, is_thumbnail_ext, load_shell_icon,
+    load_shell_thumbnail,
+};
 pub use sizes::calculate_dir_size;
 pub use undo::{apply_undo, UndoAction, UndoOutcome, UndoStack};
 pub use watcher::DirWatcher;
