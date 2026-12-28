@@ -27,10 +27,13 @@ jobs:
           RUSTFLAGS: "-C control-flow-guard"
         run: cargo build --release -p rdir-app --locked
 
-      - name: Package release archive and SHA256 checksums
+      - name: Package release archive, installer, and SHA256 checksums
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v1.0.0-manual" }
+          $versionLine = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $versionLine) { throw "Failed to read workspace version from Cargo.toml" }
+          $appVersion = $versionLine.Matches[0].Groups[1].Value
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$appVersion-manual" }
           $dist = "dist"
           $pkgDir = Join-Path $dist "RDir-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
@@ -39,16 +42,42 @@ jobs:
           Copy-Item "README.md" $pkgDir
           Copy-Item "LICENSE" $pkgDir
           Copy-Item "SECURITY.md" $pkgDir
+          Copy-Item "THREAT-MODEL.md" $pkgDir
 
           $zipPath = Join-Path $dist "RDir-$tag-windows-x64.zip"
           Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
           Copy-Item "target\release\rdir.exe" (Join-Path $dist "rdir.exe")
 
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup via Chocolatey" }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup compiler (ISCC.exe) not found" }
+
+          & $iscc "/DAppVersion=$appVersion" "/DAppTag=$tag" "/DSourceDir=$PWD\target\release" "/DOutputDir=$PWD\dist" "installer\rdir.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $setupName = "RDir-$tag-windows-x64-setup.exe"
+          $setupPath = Join-Path $dist $setupName
           $exeHash = (Get-FileHash (Join-Path $dist "rdir.exe") -Algorithm SHA256).Hash.ToLower()
           $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLower()
           @(
             "$exeHash  rdir.exe"
             "$zipHash  RDir-$tag-windows-x64.zip"
+            "$setupHash  $setupName"
           ) | Set-Content (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
 
       - name: Publish GitHub Release
@@ -58,5 +87,6 @@ jobs:
           files: |
             dist/rdir.exe
             dist/RDir-*-windows-x64.zip
+            dist/RDir-*-windows-x64-setup.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true

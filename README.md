@@ -14,7 +14,7 @@ Created by **[Kings-Bilbil](https://github.com/Kings-Bilbil)** and released unde
 
 ## Key Highlights
 
-- **Tiny & Native:** Single ~12 MB executable (`rdir.exe`), zero installer bloat, zero WebView2/Chromium.
+- **Tiny & Native:** Single ~12 MB executable (`rdir.exe`), zero WebView2/Chromium — available as both a **per-user Windows Installer** (`setup.exe`, no admin required) and a **portable** `.zip` / `.exe`.
 - **100% Offline & Private:** Zero telemetry, zero analytics, zero updater pings, zero background network calls.
 - **Safe by Default:** Deletes go to the OS Recycle Bin/Trash; overwrites write atomically to a temp sibling file with `sync_data()`; permanent deletion requires explicit confirmation.
 - **Security Hardened:** Built-in protections against DLL hijacking, zero-click SMB/NTLM leaks, unconfirmed UNC/device paths, zip-slip, multi-entry zip bombs, destination NTFS junction traversal, and BiDi filename spoofing.
@@ -41,25 +41,30 @@ Created by **[Kings-Bilbil](https://github.com/Kings-Bilbil)** and released unde
 ## Download & Install (Windows x64)
 
 ### 1. Download the Latest Release
-1. Open the **[RDir Releases page](https://github.com/Kings-Bilbil/RDir/releases/latest)**.
-2. Under **Assets**, download:
-   - `RDir-vX.Y.Z-windows-x64.zip` (recommended — contains `rdir.exe`, `README.md`, `LICENSE`, and `SECURITY.md`), or `rdir.exe` directly.
-   - `SHA256SUMS.txt` (optional, recommended to verify file integrity).
+Open the **[RDir Releases page](https://github.com/Kings-Bilbil/RDir/releases/latest)** and pick the option you prefer (plus `SHA256SUMS.txt` to verify integrity):
+
+- **Option A — Windows Installer (Recommended for most users):** `RDir-vX.Y.Z-windows-x64-setup.exe`
+  - Installs per-user to `%LOCALAPPDATA%\Programs\RDir\` (**no Administrator privileges required**).
+  - Creates a Start Menu shortcut, with optional checkboxes for a **Desktop shortcut** and a per-user **"Open in RDir"** folder right-click menu.
+  - Upgrading is seamless: run the newer `setup.exe` and it automatically closes any running RDir instance, replaces `rdir.exe`, and keeps all your preferences & bookmarks in `%APPDATA%\RDir\`.
+- **Option B — Portable (Zero registry changes):** `RDir-vX.Y.Z-windows-x64.zip` (contains `rdir.exe`, `README.md`, `LICENSE`, `SECURITY.md`, and `THREAT-MODEL.md`) or `rdir.exe` directly.
 
 ### 2. Verify Integrity (Recommended)
 Open **PowerShell** in your download folder and run:
 
 ```powershell
+Get-FileHash .\RDir-vX.Y.Z-windows-x64-setup.exe -Algorithm SHA256
 Get-FileHash .\rdir.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-Confirm the printed SHA-256 hash matches the line for `rdir.exe` (or the `.zip` file) in `SHA256SUMS.txt`.
+Confirm the printed SHA-256 hash matches the corresponding line in `SHA256SUMS.txt`.
 
 - **VirusTotal Scan (`v1.0.0` `rdir.exe`):** [View VirusTotal report](https://www.virustotal.com/gui/file/3f9cda92d60117688e0f57e11f9ed4e018998cda9f92172ea7e5f41f9470e5ff) (SHA-256: `3f9cda92d60117688e0f57e11f9ed4e018998cda9f92172ea7e5f41f9470e5ff`)
 
-### 3. Place `rdir.exe` in a Dedicated Folder
-Do **not** launch `rdir.exe` directly from your `Downloads` folder or removable USB media. Move or extract it to a permanent folder such as:
+### 3. Install or Extract
+- **Installer:** Double-click `RDir-vX.Y.Z-windows-x64-setup.exe` and follow the wizard.
+- **Portable:** Do **not** launch `rdir.exe` directly from your `Downloads` folder or removable USB media. Move or extract it to a permanent folder such as:
 
 ```text
 %LOCALAPPDATA%\Programs\RDir\rdir.exe
@@ -68,6 +73,7 @@ Do **not** launch `rdir.exe` directly from your `Downloads` folder or removable 
 *(Example: `C:\Users\<YourUsername>\AppData\Local\Programs\RDir\rdir.exe`)*
 
 ### 4. Create a Shortcut & Pin to Taskbar
+*(If you used the Installer, the Start Menu shortcut is already created.)*
 1. Right-click `rdir.exe` → **Show more options** → **Send to** → **Desktop (create shortcut)**.
 2. Right-click `rdir.exe` (or the shortcut) → **Pin to taskbar** or **Pin to Start**.
 3. You can also launch RDir directly in any folder from PowerShell/CMD:
@@ -75,12 +81,12 @@ Do **not** launch `rdir.exe` directly from your `Downloads` folder or removable 
    & "$env:LOCALAPPDATA\Programs\RDir\rdir.exe" "C:\Path\To\Folder"
    ```
 
-> **Note about Windows SmartScreen:** Because RDir is a free open-source binary without a paid EV code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first launch. If you downloaded it from the official GitHub Releases page and verified `SHA256SUMS.txt`, click **More info** → **Run anyway** (or build it yourself from source below).
+> **Note about Windows SmartScreen:** Because RDir is a free open-source binary without a paid EV code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first launch (for either `setup.exe` or `rdir.exe`). If you downloaded it from the official GitHub Releases page and verified `SHA256SUMS.txt`, click **More info** → **Run anyway** (or build it yourself from source below).
 
 ### 5. Uninstall
-RDir is completely portable and makes no registry changes:
-1. Delete the folder `%LOCALAPPDATA%\Programs\RDir\`.
-2. *(Optional)* Delete your saved preferences folder: `%APPDATA%\RDir\`.
+- **Installer:** Open **Windows Settings → Apps → Installed apps → RDir → Uninstall** (also removes any optional *"Open in RDir"* right-click menu entry added by the installer).
+- **Portable:** Delete the folder `%LOCALAPPDATA%\Programs\RDir\`.
+- *(Optional, both options)* Delete your saved preferences folder: `%APPDATA%\RDir\`.
 
 ### System Requirements
 - **OS:** Windows 10 (64-bit) or Windows 11 (64-bit) with DirectX 12 support.

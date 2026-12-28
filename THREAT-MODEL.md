@@ -32,6 +32,7 @@ This document defines the principals, trust boundaries, protected assets, enforc
 ## Release Build Profile
 
 - Official Windows x64 releases are built on **MSVC** with `-C control-flow-guard`, `/DEPENDENTLOADFLAG:0x800`, and `/MANIFEST:EMBED`.
+- Releases ship both a **portable archive** (`.zip` / `rdir.exe`) and a **per-user Inno Setup installer** (`setup.exe`, `PrivilegesRequired=lowest`, installing into `%LOCALAPPDATA%\Programs\RDir` with optional user-level `HKCU` *"Open in RDir"* context-menu integration only — never modifying `Win+E` or default Explorer handlers). SHA-256 checksums for all release artifacts are published in `SHA256SUMS.txt`.
 - Users are advised to install `rdir.exe` in a dedicated directory rather than launching it directly from `Downloads` or removable media.
 - Dependency advisories are checked continuously via `cargo audit` against the committed `Cargo.lock`.
 
