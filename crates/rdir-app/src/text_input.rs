@@ -24,6 +24,9 @@ pub enum TextKeyOutcome {
     Cancel,
 }
 
+const MAX_TEXT_INPUT_CHARS: usize = 4_096;
+const MAX_TEXT_UNDO: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct TextInputState {
     pub text: String,
@@ -31,6 +34,8 @@ pub struct TextInputState {
     pub anchor: usize, // UTF-8 byte boundary
     pub scroll_x: f32,
     pub caret_reset_at: Instant,
+    undo_stack: Vec<(String, usize, usize)>,
+    redo_stack: Vec<(String, usize, usize)>,
 }
 
 impl Default for TextInputState {
@@ -48,6 +53,8 @@ impl TextInputState {
             anchor: end,
             scroll_x: 0.0,
             caret_reset_at: Instant::now(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -58,6 +65,17 @@ impl TextInputState {
         self.anchor = end;
         self.scroll_x = 0.0;
         self.caret_reset_at = Instant::now();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_TEXT_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack
+            .push((self.text.clone(), self.cursor, self.anchor));
+        self.redo_stack.clear();
     }
 
     pub fn select_all(&mut self) {
@@ -112,14 +130,41 @@ impl TextInputState {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+        let mut cleaned = String::with_capacity(s.len().min(MAX_TEXT_INPUT_CHARS * 4));
+        let mut prev_cr = false;
+        for ch in s.chars() {
+            if ch == '\r' {
+                cleaned.push(' ');
+                prev_cr = true;
+            } else if ch == '\n' {
+                if !prev_cr {
+                    cleaned.push(' ');
+                }
+                prev_cr = false;
+            } else if ch == '\t' {
+                cleaned.push(' ');
+                prev_cr = false;
+            } else if !ch.is_control() {
+                cleaned.push(ch);
+                prev_cr = false;
+            } else {
+                prev_cr = false;
+            }
+        }
         if cleaned.is_empty() && self.selected_range().is_none() {
             return;
         }
+        self.push_undo();
         self.delete_selection();
+        let cur_chars = self.text.chars().count();
+        let allow = MAX_TEXT_INPUT_CHARS.saturating_sub(cur_chars);
+        let to_insert: String = cleaned.chars().take(allow).collect();
+        if to_insert.is_empty() {
+            return;
+        }
         let pos = self.clamp_boundary(self.cursor);
-        self.text.insert_str(pos, &cleaned);
-        let next = pos + cleaned.len();
+        self.text.insert_str(pos, &to_insert);
+        let next = pos + to_insert.len();
         self.cursor = next;
         self.anchor = next;
         self.caret_reset_at = Instant::now();
@@ -207,6 +252,8 @@ impl TextInputState {
         const VK_C: u16 = 0x43;
         const VK_V: u16 = 0x56;
         const VK_X: u16 = 0x58;
+        const VK_Y: u16 = 0x59;
+        const VK_Z: u16 = 0x5A;
 
         self.caret_reset_at = Instant::now();
 
@@ -218,13 +265,18 @@ impl TextInputState {
                 }
                 VK_C => {
                     if let Some((lo, hi)) = self.selected_range() {
+                        let lo = self.clamp_boundary(lo);
+                        let hi = self.clamp_boundary(hi);
                         let _ = rdir_core::set_clipboard_text(&self.text[lo..hi]);
                     }
                     return TextKeyOutcome::Moved;
                 }
                 VK_X => {
                     if let Some((lo, hi)) = self.selected_range() {
+                        let lo = self.clamp_boundary(lo);
+                        let hi = self.clamp_boundary(hi);
                         let _ = rdir_core::set_clipboard_text(&self.text[lo..hi]);
+                        self.push_undo();
                         self.delete_selection();
                         return TextKeyOutcome::Changed;
                     }
@@ -233,6 +285,28 @@ impl TextInputState {
                 VK_V => {
                     if let Some(clip) = rdir_core::get_clipboard_text() {
                         self.insert_str(&clip);
+                        return TextKeyOutcome::Changed;
+                    }
+                    return TextKeyOutcome::Ignored;
+                }
+                VK_Z if !mods.shift => {
+                    if let Some((t, c, a)) = self.undo_stack.pop() {
+                        self.redo_stack
+                            .push((self.text.clone(), self.cursor, self.anchor));
+                        self.text = t;
+                        self.cursor = self.clamp_boundary(c);
+                        self.anchor = self.clamp_boundary(a);
+                        return TextKeyOutcome::Changed;
+                    }
+                    return TextKeyOutcome::Ignored;
+                }
+                VK_Y | VK_Z => {
+                    if let Some((t, c, a)) = self.redo_stack.pop() {
+                        self.undo_stack
+                            .push((self.text.clone(), self.cursor, self.anchor));
+                        self.text = t;
+                        self.cursor = self.clamp_boundary(c);
+                        self.anchor = self.clamp_boundary(a);
                         return TextKeyOutcome::Changed;
                     }
                     return TextKeyOutcome::Ignored;
@@ -287,12 +361,15 @@ impl TextInputState {
                 TextKeyOutcome::Moved
             }
             VK_BACK => {
-                if self.delete_selection() {
+                if self.selected_range().is_some() {
+                    self.push_undo();
+                    self.delete_selection();
                     return TextKeyOutcome::Changed;
                 }
                 if self.cursor == 0 {
                     return TextKeyOutcome::Ignored;
                 }
+                self.push_undo();
                 let prev = if mods.ctrl {
                     self.prev_word(self.cursor)
                 } else {
@@ -304,12 +381,15 @@ impl TextInputState {
                 TextKeyOutcome::Changed
             }
             VK_DELETE => {
-                if self.delete_selection() {
+                if self.selected_range().is_some() {
+                    self.push_undo();
+                    self.delete_selection();
                     return TextKeyOutcome::Changed;
                 }
                 if self.cursor >= self.text.len() {
                     return TextKeyOutcome::Ignored;
                 }
+                self.push_undo();
                 let next = if mods.ctrl {
                     self.next_word(self.cursor)
                 } else {
@@ -372,12 +452,13 @@ pub fn paint_text_input(
     style: TextStyle,
     p: &Palette,
 ) {
-    let inner = rect.shrink2(4.0, 2.0);
+    let inner = rect.shrink2(4.0, 1.0);
     if focused {
         state.ensure_caret_visible(d2d, inner.width(), style);
     } else {
         state.scroll_x = 0.0;
     }
+    let scroll = state.scroll_x.round();
 
     d2d.push_clip(inner);
 
@@ -386,16 +467,15 @@ pub fn paint_text_input(
     } else {
         if focused {
             if let Some((lo, hi)) = state.selected_range() {
-                let x0 = inner.l + d2d.measure_caret_x(&state.text, style, lo) - state.scroll_x;
-                let x1 = inner.l + d2d.measure_caret_x(&state.text, style, hi) - state.scroll_x;
+                let x0 = inner.l + d2d.measure_caret_x(&state.text, style, lo) - scroll;
+                let x1 = inner.l + d2d.measure_caret_x(&state.text, style, hi) - scroll;
                 let sel_rect = Rect::from_min_max(x0, inner.t + 1.0, x1, inner.b - 1.0);
                 d2d.fill_rect(sel_rect, p.bg_row_selected);
             }
         }
-        let text_h = 16.0;
-        let ty = inner.center().y - text_h * 0.5;
         d2d.draw_text_no_trim(
-            Pt::new(inner.l - state.scroll_x, ty),
+            Pt::new(inner.l - scroll, inner.t),
+            inner.height(),
             &state.text,
             style,
             p.text_primary,
@@ -403,10 +483,11 @@ pub fn paint_text_input(
     }
 
     if focused && state.caret_visible() {
-        let cx = inner.l + d2d.measure_caret_x(&state.text, style, state.cursor) - state.scroll_x;
-        let cy0 = inner.center().y - 7.5;
-        let cy1 = inner.center().y + 7.5;
-        d2d.line(Pt::new(cx, cy0), Pt::new(cx, cy1), p.text_primary, 1.3);
+        let cx = (inner.l + d2d.measure_caret_x(&state.text, style, state.cursor) - scroll).round()
+            + 0.5;
+        let cy0 = (inner.center().y - 7.5).round();
+        let cy1 = (inner.center().y + 7.5).round();
+        d2d.line(Pt::new(cx, cy0), Pt::new(cx, cy1), p.text_primary, 1.0);
     }
 
     d2d.pop_clip();
@@ -449,5 +530,27 @@ mod tests {
         s.handle_key(0x25, Modifiers::default()); // Left
         s.handle_key(0x2E, Modifiers::default()); // Delete
         assert_eq!(s.text, "dün");
+    }
+
+    #[test]
+    fn paste_caps_length_replaces_newlines_and_supports_undo_redo() {
+        let mut s = TextInputState::new(String::new());
+        s.insert_str("line1\r\nline2\tline3\nline4");
+        assert_eq!(s.text, "line1 line2 line3 line4");
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        assert_eq!(s.handle_key(0x5A, ctrl), TextKeyOutcome::Changed); // Ctrl+Z
+        assert_eq!(s.text, "");
+        assert_eq!(s.handle_key(0x59, ctrl), TextKeyOutcome::Changed); // Ctrl+Y
+        assert_eq!(s.text, "line1 line2 line3 line4");
+
+        let huge = "a".repeat(MAX_TEXT_INPUT_CHARS + 500);
+        s.set_text(String::new());
+        s.insert_str(&huge);
+        assert_eq!(s.text.chars().count(), MAX_TEXT_INPUT_CHARS);
     }
 }

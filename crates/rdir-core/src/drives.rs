@@ -51,6 +51,32 @@ pub fn list_drives() -> Vec<DriveInfo> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SetThreadErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX,
+    };
+
+    struct ErrorModeGuard(u32);
+    impl Drop for ErrorModeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let mut _ignored = 0u32;
+                let _ = SetThreadErrorMode(self.0, &mut _ignored);
+            }
+        }
+    }
+
+    let mut old_mode = 0u32;
+    let _err_guard = unsafe {
+        if SetThreadErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
+            &mut old_mode,
+        ) != 0
+        {
+            Some(ErrorModeGuard(old_mode))
+        } else {
+            None
+        }
+    };
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
@@ -127,7 +153,7 @@ pub fn list_drives() -> Vec<DriveInfo> {
                 if space_ok == 0 {
                     (label, fs_name, 0, 0)
                 } else {
-                    (label, fs_name, total_bytes, total_free)
+                    (label, fs_name, total_bytes, free_avail)
                 }
             };
 

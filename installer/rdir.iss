@@ -1,5 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.1.0"
+#endif
+
+#if Pos("-", AppVersion) > 0
+  #define AppNumericVersion Copy(AppVersion, 1, Pos("-", AppVersion) - 1)
+#else
+  #define AppNumericVersion AppVersion
 #endif
 
 #ifndef AppTag
@@ -29,14 +35,14 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 CloseApplicationsFilter=rdir.exe
-RestartApplications=yes
+RestartApplications=no
 SetupIconFile=..\crates\rdir-app\rdir.ico
 UninstallDisplayIcon={app}\rdir.exe
 UninstallDisplayName=RDir
 LicenseFile=..\LICENSE
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppNumericVersion}.0
 VersionInfoProductName=RDir
-VersionInfoProductVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppNumericVersion}.0
 VersionInfoCompany=Kings-Bilbil
 VersionInfoDescription=RDir - Ultra-fast Pure-Rust File Explorer Setup
 OutputDir={#OutputDir}
@@ -69,11 +75,11 @@ Name: "{autodesktop}\RDir"; Filename: "{app}\rdir.exe"; Tasks: desktopicon
 ; Strictly per-user (HKCU) optional "Open in RDir" menu — never modifies Win+E or default Explorer handlers.
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInRDir"; ValueType: string; ValueData: "Open in RDir"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInRDir"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\rdir.exe"",0"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInRDir\command"; ValueType: string; ValueData: """{app}\rdir.exe"" ""%1"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenInRDir\command"; ValueType: string; ValueData: """{app}\rdir.exe"" ""%1\."""; Tasks: contextmenu
 
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInRDir"; ValueType: string; ValueData: "Open in RDir"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInRDir"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\rdir.exe"",0"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInRDir\command"; ValueType: string; ValueData: """{app}\rdir.exe"" ""%V"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\OpenInRDir\command"; ValueType: string; ValueData: """{app}\rdir.exe"" ""%V\."""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\rdir.exe"; Description: "{cm:LaunchProgram,RDir}"; Flags: nowait postinstall skipifsilent

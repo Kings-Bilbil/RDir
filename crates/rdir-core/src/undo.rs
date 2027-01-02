@@ -55,6 +55,9 @@ impl UndoStack {
     }
 
     pub fn push_redo(&mut self, action: UndoAction) {
+        if self.redo.len() >= MAX_UNDO_ITEMS {
+            self.redo.remove(0);
+        }
         self.redo.push(action);
     }
 
@@ -86,6 +89,12 @@ impl UndoStack {
 /// Safely applies an undo/redo action without overwriting newly created files.
 /// Returns partial-progress details when only a subset of moved items succeeds.
 pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
+    apply_undo_mode(action, false)
+}
+
+/// Same as [`apply_undo`] with accurate `"Undid"` / `"Redid"` wording.
+pub fn apply_undo_mode(action: &UndoAction, is_redo: bool) -> Result<UndoOutcome, String> {
+    let verb = if is_redo { "Redid" } else { "Undid" };
     let mut dirs = Vec::new();
     let mut record_dir = |p: &PathBuf| {
         if let Some(parent) = p.parent() {
@@ -100,10 +109,10 @@ pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
         UndoAction::Rename { from, to } => {
             let ext_from = to_extended_path(from);
             let ext_to = to_extended_path(to);
-            if !ext_to.exists() {
+            if fs::symlink_metadata(&ext_to).is_err() {
                 return Err(String::from("Cannot undo rename: item no longer exists"));
             }
-            if ext_from.exists() && !same_path_ci(from, to) {
+            if fs::symlink_metadata(&ext_from).is_ok() && !same_path_ci(from, to) {
                 return Err(String::from(
                     "Cannot undo rename: an item already exists at the original name",
                 ));
@@ -122,7 +131,7 @@ pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
                 }),
                 retry_remaining: None,
                 affected_dirs: dirs,
-                message: format!("Undid rename -> '{name}'"),
+                message: format!("{verb} rename -> '{name}'"),
                 is_warning: false,
             })
         }
@@ -134,10 +143,10 @@ pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
             for (orig, dst) in pairs {
                 let ext_orig = to_extended_path(orig);
                 let ext_dst = to_extended_path(dst);
-                if !ext_dst.exists() {
+                if fs::symlink_metadata(&ext_dst).is_err() {
                     continue;
                 }
-                if ext_orig.exists() && !same_path_ci(orig, dst) {
+                if fs::symlink_metadata(&ext_orig).is_ok() && !same_path_ci(orig, dst) {
                     last_err = Some(format!(
                         "Original location already contains '{}'",
                         orig.file_name()
@@ -155,14 +164,31 @@ pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
                     let mv = move_items(
                         std::slice::from_ref(dst),
                         orig_parent,
-                        ConflictPolicy::Skip,
+                        ConflictPolicy::AutoRename,
                         &AtomicBool::new(false),
                         |_| {},
                     );
                     if mv.completed > 0 && mv.errors.is_empty() {
+                        // Cross-volume move preserves `dst`'s filename; restore original name if
+                        // the initial move had auto-renamed it (e.g. `report (2).txt` -> `report.txt`).
+                        let landed = mv
+                            .moved_or_created
+                            .first()
+                            .map(|(_, p)| p.clone())
+                            .unwrap_or_else(|| {
+                                orig_parent.join(dst.file_name().unwrap_or_default())
+                            });
+                        let final_path = if !same_path_ci(&landed, orig)
+                            && fs::symlink_metadata(&ext_orig).is_err()
+                            && fs::rename(to_extended_path(&landed), &ext_orig).is_ok()
+                        {
+                            orig.clone()
+                        } else {
+                            landed
+                        };
                         record_dir(orig);
                         record_dir(dst);
-                        inverse.push((dst.clone(), orig.clone()));
+                        inverse.push((dst.clone(), final_path));
                     } else {
                         last_err = mv
                             .errors
@@ -187,7 +213,7 @@ pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
                     true,
                 )
             } else {
-                (format!("Undid move ({count} item(s))"), false)
+                (format!("{verb} move ({count} item(s))"), false)
             };
             Ok(UndoOutcome {
                 inverse: Some(UndoAction::Move { pairs: inverse }),
@@ -202,15 +228,25 @@ pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
             })
         }
         UndoAction::Created { paths } => {
-            let existing: Vec<PathBuf> = paths
-                .iter()
-                .filter(|p| to_extended_path(p).exists())
-                .cloned()
-                .collect();
+            let mut existing = Vec::new();
+            for p in paths {
+                if let Some(parent) = p.parent() {
+                    if crate::ops::ensure_no_symlink_components(parent).is_err() {
+                        continue;
+                    }
+                }
+                if fs::symlink_metadata(to_extended_path(p)).is_ok() {
+                    existing.push(p.clone());
+                }
+            }
             if existing.is_empty() {
                 return Err(String::from("Created items no longer exist"));
             }
-            trash::delete_all(&existing).map_err(|e| format!("Undo create failed: {e}"))?;
+            let norm_existing: Vec<PathBuf> = existing
+                .iter()
+                .map(|p| crate::platform::normalize_shell_path(p))
+                .collect();
+            trash::delete_all(&norm_existing).map_err(|e| format!("Undo create failed: {e}"))?;
             for p in &existing {
                 record_dir(p);
             }
@@ -229,10 +265,20 @@ pub fn apply_undo(action: &UndoAction) -> Result<UndoOutcome, String> {
                 let items =
                     trash::os_limited::list().map_err(|e| format!("Recycle Bin error: {e}"))?;
                 let mut to_restore = Vec::new();
+                let mut seen_keys = std::collections::HashSet::new();
                 let mut skipped_existing = 0usize;
 
                 for target in paths {
-                    if to_extended_path(target).exists() {
+                    if !seen_keys.insert(crate::ops::path_key(target)) {
+                        continue;
+                    }
+                    if let Some(parent) = target.parent() {
+                        if crate::ops::ensure_no_symlink_components(parent).is_err() {
+                            skipped_existing += 1;
+                            continue;
+                        }
+                    }
+                    if fs::symlink_metadata(to_extended_path(target)).is_ok() {
                         skipped_existing += 1;
                         continue;
                     }

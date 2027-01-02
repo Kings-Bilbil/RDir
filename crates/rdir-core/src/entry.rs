@@ -96,17 +96,10 @@ impl FileEntry {
 
     /// Display name matching Windows File Explorer (hides `.lnk` / `.url` suffixes on shortcuts).
     pub fn display_name(&self) -> &str {
-        if self.category == FileCategory::Shortcut {
-            if let Some(stem) = self
-                .name
-                .strip_suffix(".lnk")
-                .or_else(|| self.name.strip_suffix(".LNK"))
-                .or_else(|| self.name.strip_suffix(".url"))
-                .or_else(|| self.name.strip_suffix(".URL"))
-            {
-                if !stem.is_empty() {
-                    return stem;
-                }
+        if self.category == FileCategory::Shortcut && self.name.len() > 4 {
+            let tail = &self.name[self.name.len() - 4..];
+            if tail.eq_ignore_ascii_case(".lnk") || tail.eq_ignore_ascii_case(".url") {
+                return &self.name[..self.name.len() - 4];
             }
         }
         &self.name
@@ -118,8 +111,9 @@ impl FileEntry {
     }
 }
 
-/// Replaces Unicode Bidirectional override characters (`U+202A..=U+202E`, `U+2066..=U+2069`,
-/// `U+200E`, `U+200F`) and ASCII control characters with visible warning markers so filenames
+/// Replaces Unicode Bidirectional override/isolate characters (`U+202A..=U+202E`,
+/// `U+2066..=U+2069`, `U+200E`, `U+200F`, `U+061C`), line/paragraph separators, zero-width
+/// formatters, soft hyphens, and control characters with visible warning markers so filenames
 /// cannot visually spoof their extension (e.g. `report[RLO]fdp.exe`).
 pub fn sanitize_display_name(s: &str) -> String {
     let mut needs_clean = false;
@@ -134,12 +128,9 @@ pub fn sanitize_display_name(s: &str) -> String {
     }
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
-        if matches!(
-            ch,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
-        ) {
+        if is_bidi_char(ch) {
             out.push_str("[BiDi]");
-        } else if ch.is_control() {
+        } else if is_invisible_or_line_break_char(ch) || ch.is_control() {
             out.push('?');
         } else {
             out.push(ch);
@@ -148,11 +139,64 @@ pub fn sanitize_display_name(s: &str) -> String {
     out
 }
 
-fn is_dangerous_display_char(ch: char) -> bool {
+/// Sanitizes text shown in the Preview Pane against Unicode BiDi Trojan Source overrides
+/// and invisible/control spoofing characters while preserving `\n`, `\r`, and `\t`.
+pub fn sanitize_preview_text(s: &str) -> String {
+    let mut needs_clean = false;
+    for ch in s.chars() {
+        if !matches!(ch, '\n' | '\r' | '\t') && is_dangerous_display_char(ch) {
+            needs_clean = true;
+            break;
+        }
+    }
+    if !needs_clean {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(ch);
+        } else if is_bidi_char(ch) {
+            out.push_str("[BiDi]");
+        } else if is_invisible_or_line_break_char(ch) || ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_bidi_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
-    ) || ch.is_control()
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+fn is_invisible_or_line_break_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{00AD}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+pub fn is_dangerous_display_char(ch: char) -> bool {
+    is_bidi_char(ch) || is_invisible_or_line_break_char(ch) || ch.is_control()
 }
 
 pub fn classify_extension(kind: EntryKind, ext: &str) -> FileCategory {
@@ -177,9 +221,10 @@ pub fn classify_extension(kind: EntryKind, ext: &str) -> FileCategory {
         }
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
         | "epub" => FileCategory::Document,
-        "lnk" | "url" => FileCategory::Shortcut,
+        "lnk" | "url" | "website" | "scf" | "library-ms" | "searchconnector-ms"
+        | "settingcontent-ms" => FileCategory::Shortcut,
         "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "hta" | "reg"
-        | "inf" | "scf" | "gadget" | "jar" | "sh" => FileCategory::Script,
+        | "inf" | "gadget" | "jar" | "sh" => FileCategory::Script,
         "exe" | "msi" | "dll" | "sys" | "appimage" | "deb" | "rpm" | "apk" | "com" | "scr"
         | "pif" | "cpl" | "msc" => FileCategory::Executable,
         _ => FileCategory::Other,
@@ -187,13 +232,21 @@ pub fn classify_extension(kind: EntryKind, ext: &str) -> FileCategory {
 }
 
 pub fn system_time_to_secs(time: Option<SystemTime>) -> i64 {
-    time.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    let Some(t) = time else {
+        return 0;
+    };
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(err) => {
+            let secs = err.duration().as_secs();
+            let clamped = i64::try_from(secs).unwrap_or(i64::MAX);
+            clamped.saturating_neg().max(i64::MIN + 1)
+        }
+    }
 }
 
 pub fn format_timestamp(secs: i64) -> String {
-    if secs <= 0 {
+    if secs == 0 || secs == i64::MIN {
         return String::from("—");
     }
     match DateTime::from_timestamp(secs, 0) {
@@ -300,9 +353,9 @@ pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, order: SortOrder, d
             SortKey::Size => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)),
             SortKey::Modified => a.modified_secs.cmp(&b.modified_secs),
             SortKey::Kind => a
-                .ext
-                .cmp(&b.ext)
-                .then_with(|| natural_cmp(&a.name_lower, &b.name_lower)),
+                .kind_label()
+                .cmp(b.kind_label())
+                .then_with(|| a.ext.cmp(&b.ext)),
         };
         let ordered = match order {
             SortOrder::Asc => primary,
@@ -391,6 +444,17 @@ mod tests {
         assert!(safe.contains("[BiDi]"));
         assert!(!safe.contains('\u{202E}'));
 
+        let alm = sanitize_display_name("a\u{061C}b");
+        assert!(alm.contains("[BiDi]"));
+        assert!(!alm.contains('\u{061C}'));
+
+        for ch in [
+            '\u{2028}', '\u{2029}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{FEFF}', '\u{00AD}',
+        ] {
+            let cleaned = sanitize_display_name(&format!("x{ch}y"));
+            assert_eq!(cleaned, "x?y");
+        }
+
         assert_eq!(
             classify_extension(EntryKind::File, "scr"),
             FileCategory::Executable
@@ -415,5 +479,44 @@ mod tests {
             classify_extension(EntryKind::File, "wsf"),
             FileCategory::Script
         );
+    }
+
+    #[test]
+    fn audit_regression_display_name_sanitization_sort_kind_and_pre1970() {
+        let lnk = mk_entry("App.LNK", EntryKind::File, Some(10), 0);
+        let url = mk_entry("Site.URL", EntryKind::File, Some(10), 0);
+        assert_eq!(lnk.display_name(), "App");
+        assert_eq!(url.display_name(), "Site");
+
+        for ch in ['\u{3164}', '\u{2060}', '\u{E0041}'] {
+            let s = format!("doc{ch}.txt");
+            assert!(!sanitize_display_name(&s).contains(ch));
+            assert!(!sanitize_preview_text(&s).contains(ch));
+        }
+        assert_eq!(
+            sanitize_preview_text("a\tline1\nline2\u{202E}bad"),
+            "a\tline1\nline2[BiDi]bad"
+        );
+
+        for ext in ["website", "scf", "library-ms"] {
+            assert_eq!(
+                classify_extension(EntryKind::File, ext),
+                FileCategory::Shortcut
+            );
+        }
+
+        let mut items = vec![
+            mk_entry("b.zip", EntryKind::File, Some(1), 1),
+            mk_entry("a.txt", EntryKind::File, Some(1), 1),
+            mk_entry("c.rs", EntryKind::File, Some(1), 1),
+        ];
+        sort_entries(&mut items, SortKey::Kind, SortOrder::Asc, true);
+        let labels: Vec<&str> = items.iter().map(|e| e.kind_label()).collect();
+        let mut sorted_labels = labels.clone();
+        sorted_labels.sort_by_key(|s| s.to_ascii_lowercase());
+        assert_eq!(labels, sorted_labels);
+
+        let pre_1970 = format_timestamp(-86_400);
+        assert!(pre_1970.starts_with("1969-12-31"), "got {pre_1970}");
     }
 }

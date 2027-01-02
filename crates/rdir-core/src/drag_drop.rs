@@ -28,15 +28,14 @@ mod win {
         DROPEFFECT_MOVE, DROPEFFECT_NONE,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetActiveWindow, GetAsyncKeyState, GetCapture, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::Shell::{
         BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW, WindowFromPoint,
-        SM_SWAPBUTTON, WM_LBUTTONUP,
+        GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, WindowFromPoint, SM_SWAPBUTTON,
     };
 
     const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
@@ -110,13 +109,41 @@ mod win {
 
         let mut pidls = PidlGuard(Vec::with_capacity(paths.len()));
         for path in paths {
+            if crate::platform::is_unc_path(path) {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                if crate::ops::ensure_no_symlink_components(parent).is_err() {
+                    continue;
+                }
+            }
             let normalized = crate::platform::normalize_shell_path(path);
-            let path_w: Vec<u16> = normalized
+            let mut path_w: Vec<u16> = normalized
                 .as_os_str()
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let pidl = unsafe { ILCreateFromPathW(path_w.as_ptr()) };
+            let mut pidl = unsafe { ILCreateFromPathW(path_w.as_ptr()) };
+            if pidl.is_null() && path_w.len() >= 260 {
+                // Fallback to 8.3 short path so ILCreateFromPathW can resolve long paths.
+                use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+                let ext = crate::ops::to_extended_path(path);
+                let ext_w: Vec<u16> = ext
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let needed = unsafe { GetShortPathNameW(ext_w.as_ptr(), null_mut(), 0) };
+                if needed > 0 && needed < 32_768 {
+                    let mut short_w = vec![0u16; needed as usize];
+                    let written =
+                        unsafe { GetShortPathNameW(ext_w.as_ptr(), short_w.as_mut_ptr(), needed) };
+                    if written > 0 && (written as usize) < short_w.len() {
+                        path_w = short_w;
+                        pidl = unsafe { ILCreateFromPathW(path_w.as_ptr()) };
+                    }
+                }
+            }
             if !pidl.is_null() {
                 pidls.0.push(pidl);
             }
@@ -177,6 +204,13 @@ mod win {
     }
 
     pub fn start_external_file_drag(paths: &[PathBuf]) -> io::Result<ExternalDragOutcome> {
+        start_external_file_drag_with_hwnd(0, paths)
+    }
+
+    pub fn start_external_file_drag_with_hwnd(
+        hwnd: isize,
+        paths: &[PathBuf],
+    ) -> io::Result<ExternalDragOutcome> {
         if paths.is_empty() || !is_primary_mouse_down() {
             return Ok(ExternalDragOutcome::Cancelled);
         }
@@ -185,23 +219,19 @@ mod win {
         let _ole = OleGuard(ole_hr == S_OK || ole_hr == S_FALSE);
 
         let data_obj = ComPtrGuard(create_shell_data_object(paths)?);
-
-        let mut prev_capture = unsafe { GetCapture() };
-        if prev_capture.is_null() {
-            prev_capture = unsafe { GetActiveWindow() };
-        }
         unsafe { ReleaseCapture() };
 
-        let allowed: DROPEFFECT = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let allow_move = !paths
+            .iter()
+            .any(|p| crate::ops::is_protected_system_path(p));
+        let allowed: DROPEFFECT = if allow_move {
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+        } else {
+            DROPEFFECT_COPY | DROPEFFECT_LINK
+        };
         let mut out_effect: DROPEFFECT = DROPEFFECT_NONE;
-        let hr =
-            unsafe { SHDoDragDrop(null_mut(), data_obj.0, null_mut(), allowed, &mut out_effect) };
-
-        // OLE consumed the mouse release outside winit's message loop; synthesize WM_LBUTTONUP
-        // so winit/egui cleanly exits its pressed-mouse state.
-        if !prev_capture.is_null() {
-            unsafe { PostMessageW(prev_capture, WM_LBUTTONUP, 0, 0) };
-        }
+        let owner = hwnd as *mut c_void;
+        let hr = unsafe { SHDoDragDrop(owner, data_obj.0, null_mut(), allowed, &mut out_effect) };
 
         match hr {
             DRAGDROP_S_DROP => {
@@ -223,7 +253,10 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{is_cursor_outside_own_windows, is_primary_mouse_down, start_external_file_drag};
+pub use win::{
+    is_cursor_outside_own_windows, is_primary_mouse_down, start_external_file_drag,
+    start_external_file_drag_with_hwnd,
+};
 
 #[cfg(not(windows))]
 pub fn is_cursor_outside_own_windows() -> bool {
@@ -237,6 +270,14 @@ pub fn is_primary_mouse_down() -> bool {
 
 #[cfg(not(windows))]
 pub fn start_external_file_drag(_paths: &[PathBuf]) -> io::Result<ExternalDragOutcome> {
+    Ok(ExternalDragOutcome::Unsupported)
+}
+
+#[cfg(not(windows))]
+pub fn start_external_file_drag_with_hwnd(
+    _hwnd: isize,
+    _paths: &[PathBuf],
+) -> io::Result<ExternalDragOutcome> {
     Ok(ExternalDragOutcome::Unsupported)
 }
 

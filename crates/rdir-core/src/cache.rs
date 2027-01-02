@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::entry::FileEntry;
+use crate::ops::path_key;
 
 /// Bounded LRU directory cache so Back/Forward navigation feels instantaneous
 /// without allowing memory usage to grow unbounded across huge directories.
@@ -9,8 +10,8 @@ pub struct DirCache {
     max_dirs: usize,
     max_total_entries: usize,
     total_entries: usize,
-    order: VecDeque<PathBuf>,
-    map: HashMap<PathBuf, Vec<FileEntry>>,
+    order: VecDeque<String>,
+    map: HashMap<String, Vec<FileEntry>>,
 }
 
 impl DirCache {
@@ -25,8 +26,9 @@ impl DirCache {
     }
 
     pub fn get(&mut self, path: &Path) -> Option<Vec<FileEntry>> {
-        let entries = self.map.get(path)?.clone();
-        self.touch(path);
+        let key = path_key(path);
+        let entries = self.map.get(&key)?.clone();
+        self.touch(&key);
         Some(entries)
     }
 
@@ -36,9 +38,10 @@ impl DirCache {
             self.invalidate(&path);
             return;
         }
-        if let Some(old) = self.map.remove(&path) {
+        let key = path_key(&path);
+        if let Some(old) = self.map.remove(&key) {
             self.total_entries = self.total_entries.saturating_sub(old.len());
-            self.order.retain(|p| p != &path);
+            self.order.retain(|p| p != &key);
         }
         while self.map.len() >= self.max_dirs
             || self.total_entries + entries.len() > self.max_total_entries
@@ -51,14 +54,15 @@ impl DirCache {
             }
         }
         self.total_entries += entries.len();
-        self.order.push_back(path.clone());
-        self.map.insert(path, entries);
+        self.order.push_back(key.clone());
+        self.map.insert(key, entries);
     }
 
     pub fn invalidate(&mut self, path: &Path) {
-        if let Some(old) = self.map.remove(path) {
+        let key = path_key(path);
+        if let Some(old) = self.map.remove(&key) {
             self.total_entries = self.total_entries.saturating_sub(old.len());
-            self.order.retain(|p| p != path);
+            self.order.retain(|p| p != &key);
         }
     }
 
@@ -76,12 +80,12 @@ impl DirCache {
         self.map.is_empty()
     }
 
-    fn touch(&mut self, path: &Path) {
-        if self.order.back().map(|p| p.as_path()) == Some(path) {
+    fn touch(&mut self, key: &str) {
+        if self.order.back().map(String::as_str) == Some(key) {
             return;
         }
-        self.order.retain(|p| p.as_path() != path);
-        self.order.push_back(path.to_path_buf());
+        self.order.retain(|p| p != key);
+        self.order.push_back(key.to_string());
     }
 }
 
@@ -119,5 +123,15 @@ mod tests {
         assert!(cache.get(Path::new("a")).is_some());
         assert!(cache.get(Path::new("b")).is_none());
         assert!(cache.get(Path::new("c")).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cache_is_case_insensitive_on_windows() {
+        let mut cache = DirCache::new(4, 100);
+        cache.insert(PathBuf::from(r"C:\Users\Demo"), dummy(3));
+        assert!(cache.get(Path::new(r"c:\users\demo")).is_some());
+        cache.invalidate(Path::new(r"C:\USERS\DEMO"));
+        assert!(cache.get(Path::new(r"C:\Users\Demo")).is_none());
     }
 }

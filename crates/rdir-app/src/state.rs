@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rdir_core::{
-    sort_entries, FileEntry, PreviewData, SearchHit, SortKey, SortOrder, TransferProgress,
+    sort_entries, EntryKind, FileEntry, PreviewData, SearchHit, SortKey, SortOrder,
+    TransferProgress,
 };
 
 use crate::d2d::D2dBitmap;
 use crate::geom::Pt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaneId {
     Left,
     Right,
@@ -110,6 +111,7 @@ pub enum PendingConflictOp {
 #[derive(Debug, Clone, Copy)]
 pub struct MarqueeState {
     pub origin: Pt,
+    pub origin_scroll_y: f32,
     pub current: Pt,
     pub additive: bool,
 }
@@ -147,11 +149,14 @@ pub struct TabState {
     pub search_pending_at: Option<Instant>,
     pub search_scope_label: String,
     pub search_seeded_local: bool,
+    pub dir_is_removable_or_net: bool,
 }
 
 impl TabState {
     pub fn new(id: u64, location: TabLocation, sort_key: SortKey, sort_order: SortOrder) -> Self {
         let loading = matches!(location, TabLocation::Dir(_));
+        let dir_is_removable_or_net =
+            matches!(&location, TabLocation::Dir(d) if rdir_core::is_network_drive_path(d));
         Self {
             id,
             location: location.clone(),
@@ -184,6 +189,7 @@ impl TabState {
             search_pending_at: None,
             search_scope_label: String::new(),
             search_seeded_local: false,
+            dir_is_removable_or_net,
         }
     }
 
@@ -236,11 +242,16 @@ impl TabState {
         }
         self.history.truncate(self.history_idx + 1);
         self.history.push(loc.clone());
+        const MAX_HISTORY: usize = 100;
+        if self.history.len() > MAX_HISTORY {
+            let excess = self.history.len() - MAX_HISTORY;
+            self.history.drain(0..excess);
+        }
         self.history_idx = self.history.len() - 1;
     }
 
     pub fn rebuild_visible(&mut self) {
-        let needle = self.filter_text.trim().to_ascii_lowercase();
+        let needle = self.filter_text.trim().to_lowercase();
         self.visible.clear();
         if needle.is_empty() {
             self.visible.extend(0..self.entries.len());
@@ -256,6 +267,13 @@ impl TabState {
                 self.focused_row = None;
             } else if row >= self.visible.len() {
                 self.focused_row = Some(self.visible.len() - 1);
+            }
+        }
+        if let Some(anchor) = self.anchor_row {
+            if self.visible.is_empty() {
+                self.anchor_row = None;
+            } else if anchor >= self.visible.len() {
+                self.anchor_row = Some(self.visible.len() - 1);
             }
         }
     }
@@ -304,25 +322,11 @@ impl TabState {
                     out.push(hit.entry.path.clone());
                 }
             }
-            if out.is_empty() {
-                if let Some(row) = self.focused_row {
-                    if let Some(hit) = self.search_hits.get(row) {
-                        out.push(hit.entry.path.clone());
-                    }
-                }
-            }
             return out;
         }
         for &idx in &self.visible {
             if let Some(entry) = self.entries.get(idx) {
                 if self.selected.contains(&entry.path) {
-                    out.push(entry.path.clone());
-                }
-            }
-        }
-        if out.is_empty() {
-            if let Some(row) = self.focused_row {
-                if let Some(entry) = self.visible.get(row).and_then(|&i| self.entries.get(i)) {
                     out.push(entry.path.clone());
                 }
             }
@@ -334,7 +338,9 @@ impl TabState {
         if self.is_search_active() {
             if let Some(row) = self.focused_row {
                 if let Some(hit) = self.search_hits.get(row) {
-                    return Some(&hit.entry);
+                    if self.selected.contains(&hit.entry.path) {
+                        return Some(&hit.entry);
+                    }
                 }
             }
             return self
@@ -345,7 +351,9 @@ impl TabState {
         }
         if let Some(row) = self.focused_row {
             if let Some(entry) = self.visible.get(row).and_then(|&i| self.entries.get(i)) {
-                return Some(entry);
+                if self.selected.contains(&entry.path) {
+                    return Some(entry);
+                }
             }
         }
         self.visible
@@ -362,14 +370,14 @@ impl TabState {
                 .map(|h| &h.entry)
                 .filter(|e| self.selected.contains(&e.path))
                 .filter_map(|e| e.size)
-                .sum();
+                .fold(0u64, u64::saturating_add);
         }
         self.visible
             .iter()
             .filter_map(|&i| self.entries.get(i))
             .filter(|e| self.selected.contains(&e.path))
             .filter_map(|e| e.size)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -477,14 +485,18 @@ impl ThumbnailCache {
     }
 }
 
-pub fn shell_icon_cache_key(entry: &FileEntry) -> Option<String> {
+pub fn shell_icon_cache_key(entry: &FileEntry, dir_is_net: bool) -> Option<String> {
     if entry.is_dir() {
-        return None;
+        return if entry.kind == EntryKind::Dir && !dir_is_net && entry.readonly {
+            Some(format!("dir:{}", entry.path.to_string_lossy()))
+        } else {
+            None
+        };
     }
-    if matches!(
-        entry.ext.as_str(),
-        "lnk" | "exe" | "ico" | "url" | "cur" | "ani"
-    ) {
+    if entry.kind != EntryKind::Symlink
+        && !dir_is_net
+        && rdir_core::is_per_file_icon_ext(&entry.ext)
+    {
         Some(entry.path.to_string_lossy().into_owned())
     } else if !entry.ext.is_empty() {
         Some(format!("ext:{}", entry.ext))
@@ -590,6 +602,14 @@ pub enum DialogKind {
         dest_dir: PathBuf,
         from_os_cut: bool,
     },
+    ConfirmUncArchive {
+        is_extract: bool,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    ConfirmRemoteShortcut {
+        path: PathBuf,
+    },
     ConfirmExtensionChange {
         pane: PaneId,
         path: PathBuf,
@@ -624,6 +644,7 @@ pub struct PreviewState {
     pub data: PreviewData,
     pub bitmap: Option<(PathBuf, D2dBitmap)>,
     pub seq: u64,
+    pub text_measure_cache: Option<(f32, f32)>,
 }
 
 impl Default for PreviewState {
@@ -634,6 +655,7 @@ impl Default for PreviewState {
             data: PreviewData::None,
             bitmap: None,
             seq: 0,
+            text_measure_cache: None,
         }
     }
 }

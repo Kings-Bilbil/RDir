@@ -93,15 +93,14 @@ mod win {
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
     use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
-    use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_MESSAGE,
-    };
+    use windows_sys::Win32::UI::Shell::DROPFILES;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
 
     const DROPEFFECT_COPY: u32 = 1;
     const DROPEFFECT_MOVE: u32 = 2;
-    const MAX_CLIPBOARD_FILES: u32 = 100_000;
-    const MAX_CLIPBOARD_PATH_LEN: u32 = 32_768;
+    const MAX_CLIPBOARD_FILES: usize = 100_000;
+    const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_CLIPBOARD_PATH_LEN: usize = 32_768;
 
     struct GlobalMemGuard(HGLOBAL);
     impl GlobalMemGuard {
@@ -119,9 +118,25 @@ mod win {
         }
     }
 
-    struct ClipboardOwnerWindow(HWND);
-    impl ClipboardOwnerWindow {
-        fn new() -> Self {
+    struct GlobalUnlockGuard(HGLOBAL);
+    impl Drop for GlobalUnlockGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { GlobalUnlock(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        static CLIPBOARD_OWNER: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+    }
+
+    fn clipboard_owner_hwnd() -> HWND {
+        CLIPBOARD_OWNER.with(|cell| {
+            let existing = cell.get();
+            if !existing.is_null() {
+                return existing;
+            }
             let class_w: Vec<u16> = "STATIC\0".encode_utf16().collect();
             let title_w: Vec<u16> = "\0".encode_utf16().collect();
             let hwnd = unsafe {
@@ -140,15 +155,120 @@ mod win {
                     null(),
                 )
             };
-            Self(hwnd)
-        }
+            cell.set(hwnd);
+            hwnd
+        })
     }
-    impl Drop for ClipboardOwnerWindow {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { DestroyWindow(self.0) };
+
+    /// Single-pass O(N) parser for a `CF_HDROP` `HGLOBAL` containing a `DROPFILES` header.
+    ///
+    /// # Safety
+    /// `hglobal` must either be null or a valid Windows `HGLOBAL` allocated for `CF_HDROP`.
+    pub unsafe fn parse_hdrop_hglobal(
+        hglobal: *mut std::ffi::c_void,
+        max_files: usize,
+        max_bytes: usize,
+    ) -> Vec<PathBuf> {
+        if hglobal.is_null() || max_files == 0 {
+            return Vec::new();
+        }
+        let total_size = GlobalSize(hglobal as HGLOBAL);
+        if total_size < size_of::<DROPFILES>() {
+            return Vec::new();
+        }
+        let ptr = GlobalLock(hglobal as HGLOBAL) as *const u8;
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        let _unlock = GlobalUnlockGuard(hglobal as HGLOBAL);
+        let header = std::ptr::read_unaligned(ptr as *const DROPFILES);
+        let offset = header.pFiles as usize;
+        if offset < size_of::<DROPFILES>() || offset >= total_size {
+            return Vec::new();
+        }
+        let data_len = (total_size - offset).min(max_bytes);
+        let data = std::slice::from_raw_parts(ptr.add(offset), data_len);
+
+        let mut paths = Vec::new();
+        if header.fWide != 0 {
+            let mut cur: Vec<u16> = Vec::new();
+            let mut prev_nul = false;
+            for &chunk in data.as_chunks::<2>().0 {
+                let unit = u16::from_le_bytes(chunk);
+                if unit == 0 {
+                    if cur.is_empty() {
+                        if prev_nul {
+                            break;
+                        }
+                        break;
+                    }
+                    prev_nul = true;
+                    paths.push(PathBuf::from(OsString::from_wide(&cur)));
+                    cur.clear();
+                    if paths.len() >= max_files {
+                        break;
+                    }
+                } else {
+                    prev_nul = false;
+                    if cur.len() < MAX_CLIPBOARD_PATH_LEN {
+                        cur.push(unit);
+                    }
+                }
+            }
+            if !cur.is_empty() && paths.len() < max_files {
+                paths.push(PathBuf::from(OsString::from_wide(&cur)));
+            }
+        } else {
+            use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+            for seg in data.split(|&b| b == 0) {
+                if seg.is_empty() {
+                    break;
+                }
+                let capped = &seg[..seg.len().min(MAX_CLIPBOARD_PATH_LEN)];
+                let wlen = MultiByteToWideChar(
+                    CP_ACP,
+                    0,
+                    capped.as_ptr(),
+                    capped.len() as i32,
+                    null_mut(),
+                    0,
+                );
+                if wlen > 0 {
+                    let mut wide = vec![0u16; wlen as usize];
+                    let written = MultiByteToWideChar(
+                        CP_ACP,
+                        0,
+                        capped.as_ptr(),
+                        capped.len() as i32,
+                        wide.as_mut_ptr(),
+                        wlen,
+                    );
+                    if written > 0 {
+                        paths.push(PathBuf::from(OsString::from_wide(
+                            &wide[..written as usize],
+                        )));
+                        if paths.len() >= max_files {
+                            break;
+                        }
+                    }
+                }
             }
         }
+        paths
+    }
+
+    fn open_clipboard_retry(owner: HWND) -> io::Result<()> {
+        let mut last_err = io::Error::last_os_error();
+        for attempt in 0..5 {
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return Ok(());
+            }
+            last_err = io::Error::last_os_error();
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err(last_err)
     }
 
     struct ClipboardGuard;
@@ -168,11 +288,9 @@ mod win {
     }
 
     pub fn clear_clipboard_files() -> io::Result<()> {
-        let owner = ClipboardOwnerWindow::new();
+        let owner = clipboard_owner_hwnd();
+        open_clipboard_retry(owner)?;
         unsafe {
-            if OpenClipboard(owner.0) == 0 {
-                return Err(io::Error::last_os_error());
-            }
             let _guard = ClipboardGuard;
             if EmptyClipboard() == 0 {
                 return Err(io::Error::last_os_error());
@@ -194,11 +312,9 @@ mod win {
             .checked_add(wide_bytes)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Clipboard too large"))?;
 
-        let owner = ClipboardOwnerWindow::new();
+        let owner = clipboard_owner_hwnd();
+        open_clipboard_retry(owner)?;
         unsafe {
-            if OpenClipboard(owner.0) == 0 {
-                return Err(io::Error::last_os_error());
-            }
             let _guard = ClipboardGuard;
             if EmptyClipboard() == 0 {
                 return Err(io::Error::last_os_error());
@@ -267,7 +383,7 @@ mod win {
             if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 {
                 return None;
             }
-            if OpenClipboard(null_mut()) == 0 {
+            if open_clipboard_retry(null_mut()).is_err() {
                 return None;
             }
             let _guard = ClipboardGuard;
@@ -277,26 +393,7 @@ mod win {
                 return None;
             }
 
-            let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0).min(MAX_CLIPBOARD_FILES);
-            let mut paths = Vec::with_capacity((count as usize).min(256));
-            for idx in 0..count {
-                let len = DragQueryFileW(hdrop, idx, null_mut(), 0);
-                if len == 0 || len > MAX_CLIPBOARD_PATH_LEN {
-                    continue;
-                }
-                let Some(buf_len) = len.checked_add(1) else {
-                    continue;
-                };
-                let mut buf = vec![0u16; buf_len as usize];
-                let copied = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf_len) as usize;
-                let clamped = copied.min(buf.len());
-                if clamped > 0 {
-                    let os = OsString::from_wide(&buf[..clamped]);
-                    if !os.is_empty() {
-                        paths.push(PathBuf::from(os));
-                    }
-                }
-            }
+            let paths = parse_hdrop_hglobal(hdrop, MAX_CLIPBOARD_FILES, MAX_CLIPBOARD_BYTES);
 
             let mut mode = OsClipboardMode::Copy;
             let fmt = preferred_drop_effect_format();
@@ -329,11 +426,9 @@ mod win {
             .checked_mul(size_of::<u16>())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Text too large"))?;
 
-        let owner = ClipboardOwnerWindow::new();
+        let owner = clipboard_owner_hwnd();
+        open_clipboard_retry(owner)?;
         unsafe {
-            if OpenClipboard(owner.0) == 0 {
-                return Err(io::Error::last_os_error());
-            }
             let _guard = ClipboardGuard;
             if EmptyClipboard() == 0 {
                 return Err(io::Error::last_os_error());
@@ -366,7 +461,7 @@ mod win {
             if IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 {
                 return None;
             }
-            if OpenClipboard(null_mut()) == 0 {
+            if open_clipboard_retry(null_mut()).is_err() {
                 return None;
             }
             let _guard = ClipboardGuard;
@@ -395,7 +490,7 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     clear_clipboard_files, get_clipboard_files, get_clipboard_text, has_clipboard_files,
-    set_clipboard_files, set_clipboard_text,
+    parse_hdrop_hglobal, set_clipboard_files, set_clipboard_text,
 };
 
 #[cfg(not(windows))]

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::drives::{list_drives, DriveKind};
+use crate::drives::DriveKind;
 use crate::entry::{classify_extension, format_timestamp, EntryKind, FileEntry};
 
 const MAX_CONTENT_SCAN_BYTES: u64 = 256 * 1024;
@@ -37,7 +37,7 @@ pub struct SearchHit {
     pub match_kind: SearchMatchKind,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SizeOp {
     Gt,
     Gte,
@@ -46,25 +46,46 @@ enum SizeOp {
 }
 
 #[derive(Debug, Default)]
-struct ParsedQuery {
+pub struct ParsedQuery {
     free_terms: Vec<String>,
-    ext_filter: Option<String>,
+    ext_filters: Vec<String>,
     kind_filter: Option<String>,
     date_filter: Option<String>,
-    size_filter: Option<(SizeOp, u64)>,
-    content_terms: Vec<String>,
+    size_filters: Vec<(SizeOp, u64)>,
+    pub content_terms: Vec<String>,
     has_structured_metadata: bool,
 }
 
+fn split_query_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 impl ParsedQuery {
-    fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Self {
         let mut q = Self::default();
-        for tok in raw.split_whitespace() {
-            let lower = tok.to_ascii_lowercase();
+        for tok in split_query_tokens(raw) {
+            let lower = tok.to_lowercase();
             if let Some(val) = lower.strip_prefix("ext:") {
                 let clean = val.trim_start_matches('.').trim();
                 if !clean.is_empty() {
-                    q.ext_filter = Some(clean.to_string());
+                    q.ext_filters.push(clean.to_string());
                     q.has_structured_metadata = true;
                 }
             } else if let Some(val) = lower
@@ -84,7 +105,7 @@ impl ParsedQuery {
                 }
             } else if let Some(val) = lower.strip_prefix("size:") {
                 if let Some(parsed) = parse_size_filter(val.trim()) {
-                    q.size_filter = Some(parsed);
+                    q.size_filters.push(parsed);
                     q.has_structured_metadata = true;
                 } else {
                     q.free_terms.push(lower);
@@ -103,18 +124,16 @@ impl ParsedQuery {
 
     fn is_empty(&self) -> bool {
         self.free_terms.is_empty()
-            && self.ext_filter.is_none()
+            && self.ext_filters.is_empty()
             && self.kind_filter.is_none()
             && self.date_filter.is_none()
-            && self.size_filter.is_none()
+            && self.size_filters.is_empty()
             && self.content_terms.is_empty()
     }
 
-    fn metadata_filters_pass(&self, entry: &FileEntry) -> bool {
-        if let Some(ref ext) = self.ext_filter {
-            if entry.ext != *ext {
-                return false;
-            }
+    pub fn metadata_filters_pass(&self, entry: &FileEntry) -> bool {
+        if !self.ext_filters.is_empty() && !self.ext_filters.contains(&entry.ext) {
+            return false;
         }
         if let Some(ref kind) = self.kind_filter {
             let label_lower = entry.kind_label().to_ascii_lowercase();
@@ -129,22 +148,27 @@ impl ParsedQuery {
                 return false;
             }
         }
-        if let Some((op, threshold)) = self.size_filter {
-            let sz = entry.size.unwrap_or(0);
-            let ok = match op {
-                SizeOp::Gt => sz > threshold,
-                SizeOp::Gte => sz >= threshold,
-                SizeOp::Lt => sz < threshold,
-                SizeOp::Lte => sz <= threshold,
-            };
-            if !ok {
+        if !self.size_filters.is_empty() {
+            // Directories have no computed file size — exclude them from size: queries.
+            let Some(sz) = entry.size else {
                 return false;
+            };
+            for &(op, threshold) in &self.size_filters {
+                let ok = match op {
+                    SizeOp::Gt => sz > threshold,
+                    SizeOp::Gte => sz >= threshold,
+                    SizeOp::Lt => sz < threshold,
+                    SizeOp::Lte => sz <= threshold,
+                };
+                if !ok {
+                    return false;
+                }
             }
         }
         true
     }
 
-    fn name_matches_free_terms(&self, entry: &FileEntry) -> bool {
+    pub fn name_matches_free_terms(&self, entry: &FileEntry) -> bool {
         self.free_terms
             .iter()
             .all(|t| entry.name_lower.contains(t.as_str()))
@@ -213,6 +237,7 @@ fn parse_size_filter(s: &str) -> Option<(SizeOp, u64)> {
         "k" | "kb" => 1024.0,
         "m" | "mb" => 1024.0 * 1024.0,
         "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
     Some((op, (num * mult).max(0.0) as u64))
@@ -298,11 +323,19 @@ fn is_searchable_text_ext(ext: &str, explicit_content: bool) -> bool {
 /// External/removable/network/optical drives and OS/system/build/cache folders
 /// only match by filename and basic metadata to keep search snappy.
 pub fn is_content_indexed_dir(dir: &Path, drive_kinds: &[(String, DriveKind)]) -> bool {
-    let raw = dir.to_string_lossy().replace('/', "\\");
-    let lower = raw.to_ascii_lowercase();
+    if crate::platform::is_unc_path(dir) {
+        return false;
+    }
+    let raw = dir.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
 
-    // Check drive kind on Windows paths like `C:\...`
+    // Require an explicit fixed local drive root (`X:\...`) on Windows.
     let bytes = lower.as_bytes();
+    if cfg!(windows) && (bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':') {
+        return false;
+    }
     if bytes.len() >= 2 && bytes[1] == b':' {
         let prefix = &lower[..2];
         if let Some((_, kind)) = drive_kinds.iter().find(|(k, _)| k == prefix) {
@@ -363,11 +396,22 @@ fn contains_bytes_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
+fn contains_text_ci(haystack: &[u8], needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        contains_bytes_ascii_ci(haystack, needle_lower.as_bytes())
+    } else {
+        String::from_utf8_lossy(haystack)
+            .to_lowercase()
+            .contains(needle_lower)
+    }
+}
+
 fn file_content_matches(path: &Path, query: &ParsedQuery, buf: &mut Vec<u8>) -> bool {
-    if crate::preview::is_safe_local_regular_file(path).is_err() {
+    let ext_path = crate::ops::to_extended_path(path);
+    if crate::preview::is_safe_local_regular_file(&ext_path).is_err() {
         return false;
     }
-    let Ok(mut f) = File::open(path) else {
+    let Ok(mut f) = File::open(&ext_path) else {
         return false;
     };
     buf.clear();
@@ -377,28 +421,37 @@ fn file_content_matches(path: &Path, query: &ParsedQuery, buf: &mut Vec<u8>) -> 
     if read == 0 {
         return false;
     }
-    let probe = read.min(CONTENT_BINARY_PROBE_BYTES);
-    if buf[..probe].contains(&0) {
-        return false;
-    }
     let slice = &buf[..read];
-    if !query.content_terms.is_empty() {
-        if !query
+    let has_utf16_bom = slice.len() >= 2
+        && ((slice[0] == 0xFF && slice[1] == 0xFE) || (slice[0] == 0xFE && slice[1] == 0xFF));
+    let needs_unicode = has_utf16_bom
+        || query.content_terms.iter().any(|t| !t.is_ascii())
+        || query.free_terms.iter().any(|t| !t.is_ascii());
+
+    let terms_to_check: Vec<&str> = if !query.content_terms.is_empty() {
+        query
             .content_terms
             .iter()
-            .all(|t| contains_bytes_ascii_ci(slice, t.as_bytes()))
-        {
+            .chain(query.free_terms.iter())
+            .map(String::as_str)
+            .collect()
+    } else {
+        query.free_terms.iter().map(String::as_str).collect()
+    };
+
+    if needs_unicode {
+        let Some(text) = crate::preview::decode_text_bytes(slice, false) else {
+            return false;
+        };
+        let lowered = text.to_lowercase();
+        terms_to_check.iter().all(|t| lowered.contains(t))
+    } else {
+        let probe = read.min(CONTENT_BINARY_PROBE_BYTES);
+        if slice[..probe].contains(&0) {
             return false;
         }
-        return query
-            .free_terms
-            .iter()
-            .all(|t| contains_bytes_ascii_ci(slice, t.as_bytes()));
+        terms_to_check.iter().all(|t| contains_text_ci(slice, t))
     }
-    query
-        .free_terms
-        .iter()
-        .all(|t| contains_bytes_ascii_ci(slice, t.as_bytes()))
 }
 
 fn normalize_for_compare(path: &Path) -> String {
@@ -435,7 +488,11 @@ fn path_is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
 /// another root (e.g., `Home` quick-access Desktop/Downloads when the user home
 /// directory is already included).
 pub fn deduplicate_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut existing: Vec<PathBuf> = roots.iter().filter(|p| p.is_dir()).cloned().collect();
+    let mut existing: Vec<PathBuf> = roots
+        .iter()
+        .filter(|p| std::fs::metadata(crate::ops::to_extended_path(p)).is_ok_and(|m| m.is_dir()))
+        .cloned()
+        .collect();
     existing.sort_by_key(|p| normalize_for_compare(p).len());
 
     let mut out: Vec<PathBuf> = Vec::with_capacity(existing.len());
@@ -544,6 +601,15 @@ fn enumerate_dir(dir: &Path, mut on_entry: impl FnMut(RawEntry) -> bool) {
                 let attrs = data.dwFileAttributes;
                 let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                // Only treat actual symlinks & mount points/junctions as symlinks so
+                // OneDrive Files On-Demand cloud folders/files and WOF files stay searchable.
+                const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+                const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+                let is_symlink = is_reparse
+                    && matches!(
+                        data.dwReserved0,
+                        IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK
+                    );
                 let is_hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
                     || (name.starts_with('.') && name.len() > 1);
                 let not_content_indexed = (attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED) != 0;
@@ -552,14 +618,18 @@ fn enumerate_dir(dir: &Path, mut on_entry: impl FnMut(RawEntry) -> bool) {
                 let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
                 let ticks = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                     | (data.ftLastWriteTime.dwLowDateTime as u64);
-                let modified_secs = (ticks / 10_000_000).saturating_sub(11_644_473_600) as i64;
+                let modified_secs = if ticks == 0 {
+                    0
+                } else {
+                    (ticks / 10_000_000) as i64 - 11_644_473_600
+                };
 
                 let keep_going = on_entry(RawEntry {
                     name,
                     os_name,
                     is_dir,
-                    is_symlink: is_reparse,
-                    is_reparse,
+                    is_symlink,
+                    is_reparse: is_symlink,
                     is_hidden,
                     not_content_indexed,
                     is_cloud_offline,
@@ -624,19 +694,39 @@ fn enumerate_dir(dir: &Path, mut on_entry: impl FnMut(RawEntry) -> bool) {
     }
 }
 
+#[cfg(windows)]
 fn build_drive_kinds() -> Vec<(String, DriveKind)> {
-    list_drives()
-        .into_iter()
-        .filter_map(|d| {
-            let s = d.root.to_string_lossy().to_ascii_lowercase();
-            let b = s.as_bytes();
-            if b.len() >= 2 && b[1] == b':' {
-                Some((s[..2].to_string(), d.kind))
-            } else {
-                None
-            }
-        })
-        .collect()
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+    const DRIVE_RAMDISK: u32 = 6;
+
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u8 {
+        if (mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i) as char;
+        let root_w: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+        let kind = match unsafe { GetDriveTypeW(root_w.as_ptr()) } {
+            DRIVE_REMOVABLE => DriveKind::Removable,
+            DRIVE_FIXED => DriveKind::Fixed,
+            DRIVE_REMOTE => DriveKind::Network,
+            DRIVE_CDROM => DriveKind::Optical,
+            DRIVE_RAMDISK => DriveKind::RamDisk,
+            _ => DriveKind::Unknown,
+        };
+        out.push((format!("{}:", (b'a' + i) as char), kind));
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn build_drive_kinds() -> Vec<(String, DriveKind)> {
+    Vec::new()
 }
 
 /// Parallel multi-root Breadth-First (BFS) recursive search in 3 fast passes:
@@ -712,7 +802,8 @@ pub fn search_roots_bfs(
 
                         let dir_content_ok = content_sink.is_some()
                             && wants_content
-                            && is_content_indexed_dir(dir, &drive_kinds);
+                            && (explicit_content_only || is_content_indexed_dir(dir, &drive_kinds))
+                            && !crate::platform::is_network_drive_path(dir);
                         let parent_display = dir.to_string_lossy().into_owned();
 
                         enumerate_dir(dir, |raw| {
@@ -725,13 +816,13 @@ pub fn search_roots_bfs(
                                 return true;
                             }
 
-                            let name_lower = raw.name.to_ascii_lowercase();
+                            let name_lower = raw.name.to_lowercase();
                             let path = dir.join(&raw.os_name);
 
-                            let kind = if raw.is_dir {
-                                EntryKind::Dir
-                            } else if raw.is_symlink {
+                            let kind = if raw.is_symlink {
                                 EntryKind::Symlink
+                            } else if raw.is_dir {
+                                EntryKind::Dir
                             } else {
                                 EntryKind::File
                             };
@@ -1054,8 +1145,21 @@ mod tests {
             Path::new(r"G:\Backup\Docs"),
             &drive_kinds
         ));
+        assert!(!is_content_indexed_dir(
+            Path::new(r"\\server\share\Docs"),
+            &drive_kinds
+        ));
+        assert!(!is_content_indexed_dir(
+            Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1"),
+            &drive_kinds
+        ));
 
-        // Direct helper check for content match
+        // Direct helper check for content match (including Unicode case folding)
+        let unicode_file = docs.join("cafe.txt");
+        fs::write(&unicode_file, "Menu: CAFÉ latte\n").unwrap();
+        let parsed_u = ParsedQuery::parse("content:café");
+        let mut ubuf = Vec::new();
+        assert!(file_content_matches(&unicode_file, &parsed_u, &mut ubuf));
         let parsed = ParsedQuery::parse("needle");
         let mut buf = Vec::new();
         assert!(file_content_matches(
@@ -1067,5 +1171,55 @@ mod tests {
         assert!(is_searchable_text_ext("env", true));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_regression_quoted_phrase_multi_filters_terabyte_and_dirs() {
+        let q = ParsedQuery::parse("\"hello world\" ext:rs ext:toml size:>10b size:<1k");
+        assert_eq!(q.free_terms, vec!["hello world".to_string()]);
+        assert_eq!(q.ext_filters, vec!["rs".to_string(), "toml".to_string()]);
+        assert_eq!(q.size_filters.len(), 2);
+
+        let rs_ok = FileEntry {
+            name: "main.rs".into(),
+            name_lower: "main.rs".into(),
+            path: PathBuf::from("main.rs"),
+            kind: EntryKind::File,
+            size: Some(128),
+            modified_secs: 0,
+            modified_label: String::new(),
+            category: crate::FileCategory::Code,
+            ext: "rs".into(),
+            is_hidden: false,
+            readonly: false,
+        };
+        let dir_entry = FileEntry {
+            name: "src".into(),
+            name_lower: "src".into(),
+            path: PathBuf::from("src"),
+            kind: EntryKind::Dir,
+            size: None,
+            modified_secs: 0,
+            modified_label: String::new(),
+            category: crate::FileCategory::Folder,
+            ext: String::new(),
+            is_hidden: false,
+            readonly: false,
+        };
+        let q_size = ParsedQuery::parse("size:>10b size:<1k");
+        assert!(q_size.metadata_filters_pass(&rs_ok));
+        assert!(!q_size.metadata_filters_pass(&dir_entry));
+
+        let q_multi_ext = ParsedQuery::parse("ext:rs ext:toml");
+        assert!(q_multi_ext.metadata_filters_pass(&rs_ok));
+
+        assert_eq!(
+            parse_size_filter(">=1t"),
+            Some((SizeOp::Gte, 1024u64 * 1024 * 1024 * 1024))
+        );
+        assert_eq!(
+            parse_size_filter(">=2tb"),
+            Some((SizeOp::Gte, 2u64 * 1024 * 1024 * 1024 * 1024))
+        );
     }
 }

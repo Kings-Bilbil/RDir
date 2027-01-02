@@ -7,26 +7,56 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
 
 jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
         run: cargo test --workspace --locked
       - name: Build release
-        env:
-          RUSTFLAGS: "-C control-flow-guard"
         run: cargo build --release --workspace --locked
+      - name: Verify PE hardening headers (CFG + CET + DependentLoadFlags)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = $null
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+            }
+          }
+          if (-not $dumpbin) { throw "dumpbin.exe not found; cannot verify PE hardening" }
+          $headers = & $dumpbin /headers "target\release\rdir.exe" | Out-String
+          $loadcfg = & $dumpbin /loadconfig "target\release\rdir.exe" | Out-String
+          if ($headers -notmatch 'Control Flow Guard') {
+            throw "PE missing Control Flow Guard (GUARD_CF)"
+          }
+          if ($headers -notmatch 'CET compatible') {
+            throw "PE missing CET shadow-stack compatibility (/CETCOMPAT)"
+          }
+          if ($loadcfg -notmatch '00000800\s+Dependent Load Flags|Dependent Load Flags:\s*00000800') {
+            throw "PE missing DependentLoadFlags 0x800"
+          }
+          Write-Output "PE hardening verified: GUARD_CF, CET compatible, and DependentLoadFlags=0x800 present."
       - name: Build Windows installer (Inno Setup)
         shell: pwsh
         run: |
@@ -38,12 +68,15 @@ jobs:
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) {
-            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
-            if ($cmd) { $iscc = $cmd.Source }
-          }
-          if (-not $iscc) {
-            choco install innosetup --no-progress -y
-            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup via Chocolatey" }
+            $setupTmp = Join-Path $env:RUNNER_TEMP "innosetup-6.7.4.exe"
+            $expectedHash = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
+            Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe" -OutFile $setupTmp
+            $actualHash = (Get-FileHash $setupTmp -Algorithm SHA256).Hash.ToLower()
+            if ($actualHash -ne $expectedHash) {
+              throw "Inno Setup SHA-256 mismatch: expected $expectedHash, got $actualHash"
+            }
+            $proc = Start-Process -FilePath $setupTmp -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Inno Setup installer failed with exit code $($proc.ExitCode)" }
             $iscc = @(
               "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
               "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
@@ -57,10 +90,12 @@ jobs:
   security-audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.21.2 --locked
       - name: Run dependency CVE audit
         run: cargo audit

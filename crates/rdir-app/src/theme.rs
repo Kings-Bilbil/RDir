@@ -101,7 +101,7 @@ impl Palette {
             border_subtle: Color::rgb(238, 238, 238),
             text_primary: Color::rgb(26, 26, 26),
             text_secondary: Color::rgb(92, 92, 92),
-            text_muted: Color::rgb(126, 126, 126),
+            text_muted: Color::rgb(96, 96, 96),
             text_disabled: Color::rgb(172, 172, 172),
             accent: Color::rgb(0, 103, 192),
             accent_soft: Color::rgba(0, 103, 192, 26),

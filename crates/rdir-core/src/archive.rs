@@ -18,6 +18,8 @@ const MAX_EXTRACT_ENTRIES: usize = 50_000;
 const ZIP_BOMB_MIN_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB single-entry threshold
 const ZIP_BOMB_CUMULATIVE_MIN_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cumulative threshold
 const ZIP_BOMB_MAX_RATIO: u64 = 100; // >100x compression ratio triggers abort
+const MAX_EXTRACT_DEPTH: usize = 64;
+static ZIP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct TempGuard {
     path: PathBuf,
@@ -169,27 +171,39 @@ pub fn compress_to_zip(
         };
     }
 
+    let Some(dest_parent) = dest_zip.parent() else {
+        return empty_op_err(String::from("Invalid destination zip path"));
+    };
+    if let Err(e) = crate::ops::ensure_no_symlink_components(dest_parent) {
+        return empty_op_err(format!("Cannot write archive: {e}"));
+    }
+
+    let seq = ZIP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_zip = dest_zip.with_file_name(format!(
-        ".{}.{}.rdir.zip.tmp",
+        ".{}.{}.{}.rdir.zip.tmp",
         std::process::id(),
+        seq,
         dest_zip
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| String::from("archive"))
     ));
     let ext_tmp = to_extended_path(&tmp_zip);
-    let mut tmp_guard = TempGuard::new(ext_tmp.clone());
 
-    let file = match File::create(&ext_tmp) {
+    let file = match File::create_new(&ext_tmp) {
         Ok(f) => f,
         Err(e) => return empty_op_err(format!("Failed to create zip: {e}")),
     };
+    let mut tmp_guard = TempGuard::new(ext_tmp.clone());
 
     let mut writer = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(total_bytes > 3_500_000_000);
     let total_items = entries.len().max(1);
     let mut done_bytes = 0u64;
     let mut buf = vec![0u8; ZIP_BUF_SIZE];
+    let mut fatal_err = false;
 
     for (idx, (path, rel, is_dir)) in entries.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -213,13 +227,16 @@ pub fn compress_to_zip(
         if *is_dir {
             if let Err(e) = writer.add_directory(rel, options) {
                 errors.push(format!("Zip dir '{rel}': {e}"));
+                fatal_err = true;
+                break;
             }
             continue;
         }
 
         if let Err(e) = writer.start_file(rel, options) {
             errors.push(format!("Zip '{rel}': {e}"));
-            continue;
+            fatal_err = true;
+            break;
         }
         let mut reader = match File::open(to_extended_path(path)) {
             Ok(r) => r,
@@ -244,6 +261,7 @@ pub fn compress_to_zip(
                 Ok(n) => {
                     if let Err(e) = writer.write_all(&buf[..n]) {
                         errors.push(format!("Write '{rel}': {e}"));
+                        fatal_err = true;
                         break;
                     }
                     done_bytes = done_bytes.saturating_add(n as u64);
@@ -254,20 +272,24 @@ pub fn compress_to_zip(
                 }
             }
         }
+        if fatal_err {
+            break;
+        }
+    }
+
+    if fatal_err {
+        drop(writer);
+        return OpResult {
+            completed: 0,
+            cancelled: false,
+            errors,
+            moved_or_created: Vec::new(),
+            overwritten_targets: Vec::new(),
+        };
     }
 
     match writer.finish() {
         Ok(mut out_file) => {
-            if !errors.is_empty() {
-                drop(out_file);
-                return OpResult {
-                    completed: 0,
-                    cancelled: false,
-                    errors,
-                    moved_or_created: Vec::new(),
-                    overwritten_targets: Vec::new(),
-                };
-            }
             let _ = out_file.flush();
             let _ = out_file.sync_data();
             drop(out_file);
@@ -318,6 +340,29 @@ pub fn extract_zip(
     }
 }
 
+/// Atomically reserves a unique extraction directory under `parent`, rejecting symlink ancestors.
+pub fn reserve_unique_extract_dir(parent: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    crate::ops::ensure_no_symlink_components(parent)?;
+    let safe_stem = crate::ops::validate_entry_name(stem).unwrap_or("Extracted");
+    for idx in 1..10_000usize {
+        let name = if idx == 1 {
+            safe_stem.to_string()
+        } else {
+            format!("{safe_stem} ({idx})")
+        };
+        let candidate = parent.join(name);
+        match fs::create_dir(to_extended_path(&candidate)) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Could not allocate unique extraction folder",
+    ))
+}
+
 fn extract_zip_inner(
     zip_path: &Path,
     dest_dir: &Path,
@@ -328,6 +373,7 @@ fn extract_zip_inner(
         Ok(f) => f,
         Err(e) => return empty_op_err(format!("Cannot open zip: {e}")),
     };
+    let zip_file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut archive = match ZipArchive::new(file) {
         Ok(a) => a,
         Err(e) => return empty_op_err(format!("Invalid zip archive: {e}")),
@@ -338,7 +384,22 @@ fn extract_zip_inner(
             archive.len()
         ));
     }
-    if let Err(e) = fs::create_dir_all(to_extended_path(dest_dir)) {
+    if archive.has_overlapping_entries().unwrap_or(true) {
+        return empty_op_err(String::from(
+            "Aborted archive: overlapping zip entries detected",
+        ));
+    }
+    if let Err(e) = crate::ops::ensure_no_symlink_components(dest_dir) {
+        return empty_op_err(format!("Cannot use output folder: {e}"));
+    }
+    let ext_dest = to_extended_path(dest_dir);
+    if let Ok(dm) = fs::symlink_metadata(&ext_dest) {
+        if dm.file_type().is_symlink() || !dm.is_dir() {
+            return empty_op_err(String::from(
+                "Aborted archive: destination folder is a symlink/junction or non-directory",
+            ));
+        }
+    } else if let Err(e) = fs::create_dir(&ext_dest) {
         return empty_op_err(format!("Cannot create output folder: {e}"));
     }
 
@@ -372,12 +433,36 @@ fn extract_zip_inner(
                 continue;
             }
         };
+        if entry.is_symlink() {
+            errors.push(format!("Skipped symlink archive entry '#{idx}'"));
+            continue;
+        }
         let Some(rel_path) = entry.enclosed_name() else {
+            errors.push(format!("Blocked unsafe traversal entry '#{idx}'"));
             continue;
         };
-        let compressed_size = entry.compressed_size();
+        if rel_path.components().count() > MAX_EXTRACT_DEPTH {
+            errors.push(format!(
+                "Skipped deeply nested archive entry '#{idx}' (depth > {MAX_EXTRACT_DEPTH})"
+            ));
+            continue;
+        }
+        let mut unsafe_reason = None;
+        for comp in rel_path.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                if let Err(e) = crate::ops::validate_archive_segment(&seg.to_string_lossy()) {
+                    unsafe_reason = Some(e.to_string());
+                    break;
+                }
+            }
+        }
         let raw_out_path = dest_dir.join(&rel_path);
         let name = rel_path.to_string_lossy().into_owned();
+        if let Some(reason) = unsafe_reason {
+            errors.push(format!("Skipped unsafe archive entry '{name}': {reason}"));
+            continue;
+        }
+        let compressed_size = entry.compressed_size();
         on_progress(TransferProgress {
             done_items: idx,
             total_items,
@@ -387,7 +472,7 @@ fn extract_zip_inner(
         });
 
         if entry.is_dir() {
-            if let Err(e) = fs::create_dir_all(to_extended_path(&raw_out_path)) {
+            if let Err(e) = crate::ops::ensure_safe_dir_chain(dest_dir, &rel_path) {
                 errors.push(format!("Mkdir '{name}': {e}"));
             }
             continue;
@@ -395,7 +480,7 @@ fn extract_zip_inner(
         total_compressed = total_compressed.saturating_add(compressed_size.max(1));
 
         let norm_key = if cfg!(windows) {
-            rel_path.to_string_lossy().to_ascii_lowercase()
+            rel_path.to_string_lossy().to_lowercase()
         } else {
             rel_path.to_string_lossy().into_owned()
         };
@@ -406,22 +491,36 @@ fn extract_zip_inner(
             let fname = raw_out_path
                 .file_name()
                 .unwrap_or_else(|| std::ffi::OsStr::new("file"));
-            unique_dest_path_os(parent, fname)
+            let uniq = unique_dest_path_os(parent, fname);
+            if let Ok(rel_uniq) = uniq.strip_prefix(dest_dir) {
+                let ukey = if cfg!(windows) {
+                    rel_uniq.to_string_lossy().to_lowercase()
+                } else {
+                    rel_uniq.to_string_lossy().into_owned()
+                };
+                seen_entries.insert(ukey);
+            }
+            uniq
         };
 
-        if let Some(parent) = out_path.parent() {
-            let _ = fs::create_dir_all(to_extended_path(parent));
+        if let Some(rel_parent) = rel_path.parent() {
+            if !rel_parent.as_os_str().is_empty() {
+                if let Err(e) = crate::ops::ensure_safe_dir_chain(dest_dir, rel_parent) {
+                    errors.push(format!("Skipped '{name}': {e}"));
+                    continue;
+                }
+            }
         }
 
         let ext_out = to_extended_path(&out_path);
-        let mut out_guard = TempGuard::new(ext_out.clone());
-        let mut out = match File::create(&ext_out) {
+        let mut out = match File::create_new(&ext_out) {
             Ok(f) => f,
             Err(e) => {
                 errors.push(format!("Create '{name}': {e}"));
                 continue;
             }
         };
+        let mut out_guard = TempGuard::new(ext_out.clone());
 
         let mut entry_extracted = 0u64;
         let mut aborted = false;
@@ -448,11 +547,13 @@ fn extract_zip_inner(
                         aborted = true;
                         break;
                     }
-                    let single_bomb = entry_extracted > ZIP_BOMB_MIN_BYTES
-                        && compressed_size > 0
-                        && entry_extracted / compressed_size > ZIP_BOMB_MAX_RATIO;
+                    let eff_comp = compressed_size.min(zip_file_bytes);
+                    let single_bomb = (entry_extracted > ZIP_BOMB_MIN_BYTES
+                        && (eff_comp == 0 || entry_extracted / eff_comp > ZIP_BOMB_MAX_RATIO))
+                        || (compressed_size == 0 && entry_extracted > ZIP_BOMB_MIN_BYTES);
+                    let eff_total_comp = total_compressed.min(zip_file_bytes).max(1);
                     let cumulative_bomb = total_extracted > ZIP_BOMB_CUMULATIVE_MIN_BYTES
-                        && total_extracted / total_compressed.max(1) > ZIP_BOMB_MAX_RATIO;
+                        && total_extracted / eff_total_comp > ZIP_BOMB_MAX_RATIO;
                     if single_bomb || cumulative_bomb {
                         errors.push(format!(
                             "Aborted '{name}': suspected zip bomb (extreme compression ratio)"
@@ -491,8 +592,8 @@ fn extract_zip_inner(
             continue;
         }
         out_guard.disarm();
-        // Propagate Mark-of-the-Web from downloaded archive onto extracted files (extended-path safe).
-        crate::platform::copy_zone_identifier(&to_extended_path(zip_path), &ext_out);
+        // Propagate Mark-of-the-Web from downloaded or network archive onto extracted files.
+        crate::platform::ensure_motw_on_copy(&to_extended_path(zip_path), &ext_out);
         completed += 1;
     }
 
@@ -618,6 +719,125 @@ mod tests {
             res.errors.iter().any(|e| e.contains("zip bomb")),
             "expected zip bomb abort, got: {:?}",
             res.errors
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_blocks_ads_reserved_names_and_trailing_dots() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rdir_zip_names_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        let zip_path = root.join("unsafe_names.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for bad in ["evil.txt:stream", "CON.txt", "nul", "bad."] {
+                zw.start_file(bad, opts).unwrap();
+                zw.write_all(b"nope").unwrap();
+            }
+            zw.start_file("safe.txt", opts).unwrap();
+            zw.write_all(b"ok").unwrap();
+            zw.finish().unwrap();
+        }
+        let out_dir = root.join("out");
+        let res = extract_zip(&zip_path, &out_dir, &AtomicBool::new(false), |_| {});
+        assert_eq!(res.completed, 1);
+        assert!(out_dir.join("safe.txt").exists());
+        let extracted_names: Vec<String> = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(extracted_names, vec!["safe.txt".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_blocks_trailing_whitespace_segment() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rdir_zip_ws_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        let zip_path = root.join("ws.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("trailing_space ", opts).unwrap();
+            zw.write_all(b"nope").unwrap();
+            zw.start_file("ok.txt", opts).unwrap();
+            zw.write_all(b"yes").unwrap();
+            zw.finish().unwrap();
+        }
+        let out_dir = reserve_unique_extract_dir(&root, "out").unwrap();
+        let res = extract_zip(&zip_path, &out_dir, &AtomicBool::new(false), |_| {});
+        assert_eq!(res.completed, 1);
+        assert!(out_dir.join("ok.txt").exists());
+        let extracted_names: Vec<String> = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(extracted_names, vec!["ok.txt".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_regression_zip_slip_depth_and_case_collision() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rdir_zip_sec_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Zip-Slip entry must produce an explicit error.
+        let slip_zip = root.join("slip.zip");
+        {
+            let f = File::create(&slip_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("../evil.txt", opts).unwrap();
+            zw.write_all(b"boom").unwrap();
+            zw.finish().unwrap();
+        }
+        let slip_out = root.join("slip_out");
+        let res = extract_zip(&slip_zip, &slip_out, &AtomicBool::new(false), |_| {});
+        assert_eq!(res.completed, 0);
+        assert!(
+            !res.errors.is_empty(),
+            "expected explicit error on zip-slip entry"
+        );
+        assert!(!root.join("evil.txt").exists());
+
+        // 2. Exceeding MAX_EXTRACT_DEPTH (65 nested directories) returns a safety error.
+        let deep_zip = root.join("deep.zip");
+        {
+            let f = File::create(&deep_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let nested = format!("{}/leaf.txt", vec!["d"; 65].join("/"));
+            zw.start_file(nested, opts).unwrap();
+            zw.write_all(b"too deep").unwrap();
+            zw.finish().unwrap();
+        }
+        let deep_out = root.join("deep_out");
+        let res_deep = extract_zip(&deep_zip, &deep_out, &AtomicBool::new(false), |_| {});
+        assert_eq!(res_deep.completed, 0);
+        assert!(
+            res_deep
+                .errors
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("depth")),
+            "expected depth error, got: {:?}",
+            res_deep.errors
         );
 
         let _ = fs::remove_dir_all(&root);

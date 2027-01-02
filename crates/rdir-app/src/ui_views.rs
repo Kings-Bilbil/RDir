@@ -86,7 +86,7 @@ fn render_single_pane(
             if is_active { 1.5 } else { 1.0 },
         );
 
-        let title = app.pane(pane).tab().location.display_path();
+        let title = rdir_core::sanitize_display_name(&app.pane(pane).tab().location.display_path());
         let tr = Rect::from_min_max(hr.l + 10.0, hr.t, hr.r - 58.0, hr.b);
         d2d.draw_text(
             tr,
@@ -139,7 +139,7 @@ fn render_single_pane(
     let mut rename_rect: Option<Rect> = None;
 
     if searching {
-        render_inline_search_view(app, d2d, pane, content_rect, p);
+        rename_rect = render_inline_search_view(app, d2d, pane, content_rect, p);
     } else {
         match loc {
             TabLocation::Home => render_home_view(app, d2d, pane, content_rect, p),
@@ -246,36 +246,46 @@ fn render_single_pane(
     // Inline rename overlay (F2)
     if app.pane(pane).tab().inline_rename.is_some() {
         if let Some(rr) = rename_rect {
-            d2d.fill_rounded_rect(rr, 3.0, p.bg_address_box);
-            d2d.stroke_rounded_rect(rr, 3.0, p.accent, 1.0);
-            let focused = app.focused_input == TextInputId::InlineRename;
-            if focused {
-                app.layout.focused_input_rect = Some(rr);
+            if rr.b <= app.layout.list_rects[pane.idx()].t
+                || rr.t >= app.layout.list_rects[pane.idx()].b
+            {
+                app.cancel_inline_rename(pane);
+            } else {
+                d2d.fill_rounded_rect(rr, 3.0, p.bg_address_box);
+                d2d.stroke_rounded_rect(rr, 3.0, p.accent, 1.0);
+                let focused = app.focused_input == TextInputId::InlineRename;
+                if focused {
+                    app.layout.focused_input_rect = Some(rr);
+                }
+                paint_text_input(
+                    d2d,
+                    rr,
+                    &mut app.rename_input,
+                    "",
+                    focused,
+                    TextStyle::Body,
+                    p,
+                );
+                app.push_hit(
+                    rr,
+                    HitTarget::TextInput(TextInputId::InlineRename, rr),
+                    None,
+                );
             }
-            paint_text_input(
-                d2d,
-                rr,
-                &mut app.rename_input,
-                "",
-                focused,
-                TextStyle::Body,
-                p,
-            );
-            app.push_hit(
-                rr,
-                HitTarget::TextInput(TextInputId::InlineRename, rr),
-                None,
-            );
+        } else {
+            app.cancel_inline_rename(pane);
         }
     }
 
-    // Marquee selection lasso
+    // Marquee selection lasso (scroll-aware)
     if let Some(m) = app.pane(pane).tab().marquee {
+        let cur_scroll = app.pane(pane).tab().scroll_y;
+        let orig_y = m.origin.y + (m.origin_scroll_y - cur_scroll);
         let mr = Rect::from_min_max(
             m.origin.x.min(m.current.x),
-            m.origin.y.min(m.current.y),
+            orig_y.min(m.current.y),
             m.origin.x.max(m.current.x),
-            m.origin.y.max(m.current.y),
+            orig_y.max(m.current.y),
         )
         .intersect(content_rect);
         d2d.fill_rect(mr, p.accent_soft);
@@ -403,9 +413,10 @@ fn render_home_view(
                     p.text_primary,
                 );
                 let sub_r = Rect::from_min_max(ir.r + 12.0, tr.center().y, tr.r - 12.0, tr.b - 8.0);
+                let bm_safe = rdir_core::sanitize_display_name(&bm.to_string_lossy());
                 d2d.draw_text(
                     sub_r,
-                    &bm.to_string_lossy(),
+                    &bm_safe,
                     TextStyle::Tiny,
                     TextAlign::Left,
                     p.text_muted,
@@ -413,7 +424,7 @@ fn render_home_view(
                 app.push_hit(
                     tr.intersect(rect),
                     HitTarget::CardNav(pane, TabLocation::Dir(bm.clone())),
-                    Some(&bm.to_string_lossy()),
+                    Some(&bm_safe),
                 );
             }
         }
@@ -524,7 +535,7 @@ fn render_drive_cards(
             let tw = (dr.r - 12.0 - tx).max(40.0);
             d2d.draw_text(
                 Rect::from_min_size(tx, dr.t + 10.0, tw, 18.0),
-                &drv.display_name(),
+                &rdir_core::sanitize_display_name(&drv.display_name()),
                 TextStyle::BodyBold,
                 TextAlign::Left,
                 p.text_primary,
@@ -618,9 +629,10 @@ fn render_details_view(
         ];
         for (lbl, key, cx, cw, split_idx) in cols {
             let cr = Rect::from_min_size(cx, hr.t, (cw - 6.0).max(20.0), header_h);
-            let hov = app.is_hovered(cr);
+            let cr_clip = cr.intersect(hr);
+            let hov = app.is_hovered(cr_clip);
             if hov {
-                d2d.fill_rect(cr, p.bg_row_hover);
+                d2d.fill_rect(cr_clip, p.bg_row_hover);
             }
             let arrow = if sk == key {
                 if so == SortOrder::Asc {
@@ -646,16 +658,19 @@ fn render_details_view(
                     p.text_secondary
                 },
             );
-            app.push_hit(cr, HitTarget::ColSort(pane, key), None);
+            app.push_hit(cr_clip, HitTarget::ColSort(pane, key), None);
 
             let sr = Rect::from_min_size(cx + cw - 5.0, hr.t + 4.0, 6.0, header_h - 8.0);
-            d2d.line(
-                Pt::new(sr.center().x, sr.t),
-                Pt::new(sr.center().x, sr.b),
-                p.border_subtle,
-                1.0,
-            );
-            app.push_hit(sr, HitTarget::ColSplitter(split_idx), None);
+            let sr_clip = sr.intersect(hr);
+            if sr_clip.width() > 0.0 {
+                d2d.line(
+                    Pt::new(sr.center().x, sr.t),
+                    Pt::new(sr.center().x, sr.b),
+                    p.border_subtle,
+                    1.0,
+                );
+                app.push_hit(sr_clip, HitTarget::ColSplitter(split_idx), None);
+            }
         }
     }
 
@@ -664,6 +679,7 @@ fn render_details_view(
     let content_h = count as f32 * row_h + 12.0;
     app.layout.list_content_heights[pane.idx()] = content_h;
     app.layout.list_rects[pane.idx()] = list_rect;
+    app.layout.grid_cols[pane.idx()] = 1;
 
     if let Some(target_row) = app.pane_mut(pane).tab_mut().scroll_to_row.take() {
         let top = target_row as f32 * row_h;
@@ -741,10 +757,12 @@ fn render_details_view(
 
         let icon_s = if compact { 16.0 } else { 18.0 };
         let ir = Rect::from_min_size(x_name + 2.0, rr.center().y - icon_s * 0.5, icon_s, icon_s);
+        let dir_is_rem = app.pane(pane).tab().dir_is_removable_or_net;
         let mut drew_shell = false;
-        if let Some(ckey) = shell_icon_cache_key(&entry) {
+        if let Some(ckey) = shell_icon_cache_key(&entry, dir_is_rem) {
             if let Some(bmp) = app.shell_icons.get(&ckey, false).cloned() {
-                d2d.draw_bitmap(ir, &bmp, if entry.is_hidden { 0.55 } else { 1.0 });
+                let fit = fit_aspect_rect(ir, bmp.aspect());
+                d2d.draw_bitmap(fit, &bmp, if entry.is_hidden { 0.55 } else { 1.0 });
                 drew_shell = true;
             } else {
                 icon_requests.push((ckey, entry.path.clone(), false));
@@ -857,6 +875,7 @@ fn render_icon_grid_view(
 
     app.layout.list_content_heights[pane.idx()] = content_h;
     app.layout.list_rects[pane.idx()] = rect;
+    app.layout.grid_cols[pane.idx()] = cols;
 
     if let Some(target_row) = app.pane_mut(pane).tab_mut().scroll_to_row.take() {
         let gr = target_row / cols;
@@ -913,6 +932,7 @@ fn render_icon_grid_view(
             let inter = tr.intersect(rect);
 
             let selected = app.pane(pane).tab().selected.contains(&entry.path);
+            let focused = app.pane(pane).tab().focused_row == Some(row);
             let hov = app.is_hovered(inter);
             let drop_hi = active_drag && entry.is_dir() && hov;
 
@@ -930,6 +950,8 @@ fn render_icon_grid_view(
                 );
             } else if hov {
                 d2d.fill_rounded_rect(tr, 6.0, p.bg_row_hover);
+            } else if focused && app.active_pane == pane {
+                d2d.stroke_rounded_rect(tr, 6.0, p.border, 1.0);
             }
 
             let ir = Rect::from_min_size(tr.center().x - icon_s * 0.5, tr.t + 10.0, icon_s, icon_s);
@@ -951,7 +973,8 @@ fn render_icon_grid_view(
             }
 
             if !drew_visual {
-                if let Some(ckey) = shell_icon_cache_key(&entry) {
+                let dir_is_rem = app.pane(pane).tab().dir_is_removable_or_net;
+                if let Some(ckey) = shell_icon_cache_key(&entry, dir_is_rem) {
                     if let Some(bmp) = app.shell_icons.get(&ckey, true).cloned() {
                         let fit = fit_aspect_rect(ir, bmp.aspect());
                         d2d.draw_bitmap(fit, &bmp, if entry.is_hidden { 0.55 } else { 1.0 });
@@ -1038,7 +1061,7 @@ fn render_inline_search_view(
     pane: PaneId,
     rect: Rect,
     p: &Palette,
-) {
+) -> Option<Rect> {
     let header_h = 34.0;
     let hr = Rect::from_min_size(rect.l, rect.t, rect.width(), header_h);
     d2d.fill_rect(hr, p.bg_sidebar);
@@ -1055,11 +1078,19 @@ fn render_inline_search_view(
         let fld = t.search_hits.iter().filter(|h| h.entry.is_dir()).count();
         (t.search_searching, t.search_scope_label.clone(), tot, fld)
     };
+    let safe_scope = rdir_core::sanitize_display_name(&scope);
     let status = if searching {
-        format!("Searching in {scope}... ({total} found)")
+        format!("Searching in {safe_scope}... ({total} found)")
     } else {
         let files = total.saturating_sub(folders);
-        format!("{total} result(s) in {scope} ({folders} folder(s), {files} file(s))")
+        let cap_note = if total >= 2_000 {
+            " — capped at 2,000 results"
+        } else {
+            ""
+        };
+        format!(
+            "{total} result(s) in {safe_scope} ({folders} folder(s), {files} file(s)){cap_note}"
+        )
     };
     d2d.draw_text(
         Rect::from_min_max(hr.l + 12.0, hr.t, hr.r - 120.0, hr.b),
@@ -1080,7 +1111,7 @@ fn render_inline_search_view(
         TextAlign::Center,
         p.text_primary,
     );
-    app.push_hit(clear_r, HitTarget::SearchClear, None);
+    app.push_hit(clear_r, HitTarget::SearchClear(pane), None);
 
     if searching {
         let stop_r = Rect::from_min_size(clear_r.l - 50.0, hr.center().y - 11.0, 44.0, 22.0);
@@ -1102,6 +1133,18 @@ fn render_inline_search_view(
     let content_h = total as f32 * row_h + 12.0;
     app.layout.list_content_heights[pane.idx()] = content_h;
     app.layout.list_rects[pane.idx()] = list_rect;
+    app.layout.grid_cols[pane.idx()] = 1;
+
+    if let Some(target_row) = app.pane_mut(pane).tab_mut().scroll_to_row.take() {
+        let top = target_row as f32 * row_h;
+        let bot = top + row_h;
+        let sy = app.pane(pane).tab().scroll_y;
+        if top < sy {
+            app.pane_mut(pane).tab_mut().scroll_y = top;
+        } else if bot > sy + list_rect.height() {
+            app.pane_mut(pane).tab_mut().scroll_y = (bot - list_rect.height()).max(0.0);
+        }
+    }
 
     if total == 0 && !searching {
         d2d.draw_text(
@@ -1111,7 +1154,7 @@ fn render_inline_search_view(
             TextAlign::Center,
             p.text_muted,
         );
-        return;
+        return None;
     }
 
     let max_scroll = (content_h - list_rect.height()).max(0.0);
@@ -1121,6 +1164,13 @@ fn render_inline_search_view(
     let first = (scroll_y / row_h).floor().max(0.0) as usize;
     let vis = ((list_rect.height() / row_h).ceil() as usize) + 2;
     let last = (first + vis).min(total);
+    let rename_path = app
+        .pane(pane)
+        .tab()
+        .inline_rename
+        .as_ref()
+        .map(|r| r.path.clone());
+    let mut rename_rect_out: Option<Rect> = None;
     let mut icon_requests = Vec::new();
 
     d2d.push_clip(list_rect);
@@ -1138,19 +1188,34 @@ fn render_inline_search_view(
         );
         let inter = rr.intersect(list_rect);
         let selected = app.pane(pane).tab().selected.contains(&entry.path);
+        let focused = app.pane(pane).tab().focused_row == Some(row);
         let hov = app.is_hovered(inter);
-        if selected {
+        let drop_hi = matches!(app.active_drag, ActiveDrag::ItemDrag(_)) && entry.is_dir() && hov;
+        if selected || drop_hi {
             d2d.fill_rounded_rect(rr, 4.0, p.bg_row_selected);
-            d2d.stroke_rounded_rect(rr, 4.0, p.bg_row_selected_border, 1.0);
+            d2d.stroke_rounded_rect(
+                rr,
+                4.0,
+                if drop_hi {
+                    p.accent
+                } else {
+                    p.bg_row_selected_border
+                },
+                1.0,
+            );
         } else if hov {
             d2d.fill_rounded_rect(rr, 4.0, p.bg_row_hover);
+        } else if focused && app.active_pane == pane {
+            d2d.stroke_rounded_rect(rr, 4.0, p.border, 1.0);
         }
 
         let ir = Rect::from_min_size(rr.l + 10.0, rr.center().y - 11.0, 22.0, 22.0);
         let mut drew_shell = false;
-        if let Some(ckey) = shell_icon_cache_key(entry) {
+        let hit_is_net = rdir_core::is_network_drive_path(&entry.path);
+        if let Some(ckey) = shell_icon_cache_key(entry, hit_is_net) {
             if let Some(bmp) = app.shell_icons.get(&ckey, false).cloned() {
-                d2d.draw_bitmap(ir, &bmp, 1.0);
+                let fit = fit_aspect_rect(ir, bmp.aspect());
+                d2d.draw_bitmap(fit, &bmp, if entry.is_hidden { 0.55 } else { 1.0 });
                 drew_shell = true;
             } else {
                 icon_requests.push((ckey, entry.path.clone(), false));
@@ -1158,6 +1223,8 @@ fn render_inline_search_view(
         }
         if !drew_shell {
             paint_entry_icon(d2d, ir, entry.category, p);
+        } else if entry.category == FileCategory::Shortcut {
+            paint_shortcut_badge(d2d, ir);
         }
 
         let badge = match hit.match_kind {
@@ -1182,18 +1249,27 @@ fn render_inline_search_view(
 
         let name_r =
             Rect::from_min_max(ir.r + 10.0, rr.t + 4.0, meta_r.l - 8.0, rr.center().y + 1.0);
-        d2d.draw_text(
-            name_r,
-            &entry.safe_display_name(),
-            TextStyle::BodyBold,
-            TextAlign::Left,
-            p.text_primary,
-        );
+        if rename_path.as_deref() == Some(entry.path.as_path()) {
+            rename_rect_out = Some(Rect::from_min_max(
+                name_r.l - 2.0,
+                rr.t + 2.0,
+                name_r.r,
+                rr.center().y + 4.0,
+            ));
+        } else {
+            d2d.draw_text(
+                name_r,
+                &entry.safe_display_name(),
+                TextStyle::BodyBold,
+                TextAlign::Left,
+                p.text_primary,
+            );
+        }
 
         let path_r = Rect::from_min_max(ir.r + 10.0, rr.center().y, rr.r - 10.0, rr.b - 4.0);
         d2d.draw_text(
             path_r,
-            &hit.parent_display,
+            &rdir_core::sanitize_display_name(&hit.parent_display),
             TextStyle::Tiny,
             TextAlign::Left,
             p.text_muted,
@@ -1216,10 +1292,12 @@ fn render_inline_search_view(
         ScrollTarget::Pane(pane),
         p,
     );
+    rename_rect_out
 }
 
 pub fn render_preview_pane(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &Palette) {
     app.layout.preview_rect = rect;
+    d2d.push_clip(rect);
     d2d.fill_rect(rect, p.bg_sidebar);
     d2d.line(
         Pt::new(rect.l + 0.5, rect.t),
@@ -1273,6 +1351,7 @@ pub fn render_preview_pane(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect,
             TextAlign::Center,
             p.text_muted,
         );
+        d2d.pop_clip();
         return;
     };
 
@@ -1302,18 +1381,37 @@ pub fn render_preview_pane(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect,
             TextAlign::Left,
             p.text_muted,
         );
+        d2d.pop_clip();
         return;
     }
 
-    match app.preview.data.clone() {
-        PreviewData::None => {}
-        PreviewData::Directory => {
-            paint_entry_icon(
-                d2d,
-                Rect::from_min_size(body.l, y, 56.0, 56.0),
-                FileCategory::Folder,
-                p,
-            );
+    // Borrow preview metadata without cloning 64 KB text or 1 MiB image buffers every frame.
+    let preview_kind = match &app.preview.data {
+        PreviewData::None => 0,
+        PreviewData::Directory => 1,
+        PreviewData::Image { .. } => 2,
+        PreviewData::Text { .. } => 3,
+        PreviewData::Binary { .. } => 4,
+        PreviewData::Error(_) => 5,
+    };
+
+    match preview_kind {
+        1 => {
+            let icon_rect = Rect::from_min_size(body.l, y, 56.0, 56.0);
+            let dir_is_net = rdir_core::is_network_drive_path(&entry.path);
+            let mut drew_shell = false;
+            if let Some(ckey) = shell_icon_cache_key(&entry, dir_is_net) {
+                if let Some(bmp) = app.shell_icons.get(&ckey, true).cloned() {
+                    let fit = fit_aspect_rect(icon_rect, bmp.aspect());
+                    d2d.draw_bitmap(fit, &bmp, if entry.is_hidden { 0.55 } else { 1.0 });
+                    drew_shell = true;
+                } else {
+                    app.request_shell_icon(ckey, entry.path.clone(), true);
+                }
+            }
+            if !drew_shell {
+                paint_entry_icon(d2d, icon_rect, FileCategory::Folder, p);
+            }
             y += 66.0;
             let known = app
                 .pane(app.active_pane)
@@ -1352,50 +1450,73 @@ pub fn render_preview_pane(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect,
                 );
             }
         }
-        PreviewData::Image {
-            src_width,
-            src_height,
-            total_size,
-            ..
-        } => {
-            let meta = if src_width > 0 && src_height > 0 {
-                format!("{src_width} × {src_height}  •  {}", format_size(total_size))
-            } else {
-                format_size(total_size)
-            };
-            d2d.draw_text(
-                Rect::from_min_size(body.l, y, body.width(), 16.0),
-                &meta,
-                TextStyle::Small,
-                TextAlign::Left,
-                p.text_secondary,
-            );
-            y += 24.0;
-            let img_bounds = Rect::from_min_max(body.l, y, body.r, body.b);
-            if img_bounds.height() > 24.0 {
-                let bmp_opt: Option<D2dBitmap> = app.preview.bitmap.as_ref().and_then(|(bp, b)| {
-                    if bp == &entry.path {
-                        Some(b.clone())
-                    } else {
-                        None
+        2 => {
+            if let PreviewData::Image {
+                src_width,
+                src_height,
+                total_size,
+                ..
+            } = app.preview.data
+            {
+                let meta = if src_width > 0 && src_height > 0 {
+                    format!("{src_width} × {src_height}  •  {}", format_size(total_size))
+                } else {
+                    format_size(total_size)
+                };
+                d2d.draw_text(
+                    Rect::from_min_size(body.l, y, body.width(), 16.0),
+                    &meta,
+                    TextStyle::Small,
+                    TextAlign::Left,
+                    p.text_secondary,
+                );
+                y += 24.0;
+                let img_bounds = Rect::from_min_max(body.l, y, body.r, body.b);
+                if img_bounds.height() > 24.0 {
+                    let bmp_opt: Option<D2dBitmap> =
+                        app.preview.bitmap.as_ref().and_then(|(bp, b)| {
+                            if bp == &entry.path {
+                                Some(b.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(bmp) = bmp_opt {
+                        let fit = fit_aspect_rect(img_bounds, bmp.aspect());
+                        d2d.draw_bitmap(fit, &bmp, 1.0);
                     }
-                });
-                if let Some(bmp) = bmp_opt {
-                    let fit = fit_aspect_rect(img_bounds, bmp.aspect());
-                    d2d.draw_bitmap(fit, &bmp, 1.0);
                 }
             }
         }
-        PreviewData::Text {
-            content,
-            truncated,
-            total_size,
-        } => {
-            let meta = if truncated {
-                format!("{} (first 64 KB)", format_size(total_size))
-            } else {
-                format_size(total_size)
+        3 => {
+            let (meta, wrap_w, box_r, inner, cached_th) = {
+                let PreviewData::Text {
+                    ref content,
+                    truncated,
+                    total_size,
+                } = app.preview.data
+                else {
+                    d2d.pop_clip();
+                    return;
+                };
+                let meta = if truncated {
+                    format!("{} (first 64 KB)", format_size(total_size))
+                } else {
+                    format_size(total_size)
+                };
+                let box_r = Rect::from_min_max(body.l, y + 22.0, body.r, body.b);
+                let inner = box_r.shrink(8.0);
+                let wrap_w = (inner.width() - 6.0).max(40.0);
+                let th = match app.preview.text_measure_cache {
+                    Some((cw, ch)) if (cw - wrap_w).abs() < 0.5 => ch,
+                    _ => {
+                        let (_, h) = d2d.measure_text(content, TextStyle::Mono, wrap_w);
+                        h
+                    }
+                };
+                (meta, wrap_w, box_r, inner, th)
             };
+            app.preview.text_measure_cache = Some((wrap_w, cached_th));
             d2d.draw_text(
                 Rect::from_min_size(body.l, y, body.width(), 16.0),
                 &meta,
@@ -1403,41 +1524,87 @@ pub fn render_preview_pane(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect,
                 TextAlign::Left,
                 p.text_muted,
             );
-            y += 22.0;
-            let box_r = Rect::from_min_max(body.l, y, body.r, body.b);
-            d2d.fill_rounded_rect(box_r, 4.0, p.bg_content);
-            d2d.stroke_rounded_rect(box_r, 4.0, p.border_subtle, 1.0);
-            let inner = box_r.shrink(8.0);
-            let (_, th) =
-                d2d.measure_text(&content, TextStyle::Mono, (inner.width() - 6.0).max(40.0));
-            app.layout.preview_content_h = th + 16.0;
-            let max_s = (app.layout.preview_content_h - box_r.height()).max(0.0);
-            app.preview_scroll_y = app.preview_scroll_y.clamp(0.0, max_s);
-            d2d.push_clip(inner);
-            d2d.draw_text_wrapped(
-                Rect::from_min_size(
-                    inner.l,
-                    inner.t - app.preview_scroll_y,
-                    (inner.width() - 6.0).max(40.0),
-                    th + 20.0,
-                ),
-                &content,
-                TextStyle::Mono,
-                TextAlign::Left,
-                p.text_primary,
-            );
-            d2d.pop_clip();
-            draw_scrollbar(
-                app,
-                d2d,
-                box_r,
-                app.layout.preview_content_h,
-                app.preview_scroll_y,
-                ScrollTarget::Preview,
-                p,
-            );
+            if box_r.height() > 16.0 {
+                d2d.fill_rounded_rect(box_r, 4.0, p.bg_content);
+                d2d.stroke_rounded_rect(box_r, 4.0, p.border_subtle, 1.0);
+                app.layout.preview_content_h = cached_th + 16.0;
+                let max_s = (app.layout.preview_content_h - box_r.height()).max(0.0);
+                app.preview_scroll_y = app.preview_scroll_y.clamp(0.0, max_s);
+                let scroll_y = app.preview_scroll_y;
+                if let PreviewData::Text { ref content, .. } = app.preview.data {
+                    d2d.push_clip(inner);
+                    d2d.draw_text_wrapped(
+                        Rect::from_min_size(inner.l, inner.t - scroll_y, wrap_w, cached_th + 20.0),
+                        content,
+                        TextStyle::Mono,
+                        TextAlign::Left,
+                        p.text_primary,
+                    );
+                    d2d.pop_clip();
+                }
+                draw_scrollbar(
+                    app,
+                    d2d,
+                    box_r,
+                    app.layout.preview_content_h,
+                    scroll_y,
+                    ScrollTarget::Preview,
+                    p,
+                );
+            }
         }
-        PreviewData::Binary { total_size, ext } => {
+        4 => {
+            let (total_size, ext) = match &app.preview.data {
+                PreviewData::Binary { total_size, ext } => (*total_size, ext.clone()),
+                _ => {
+                    d2d.pop_clip();
+                    return;
+                }
+            };
+            let mut req_thumb = false;
+            let mut req_icon: Option<(String, PathBuf)> = None;
+            let mut drew_visual = false;
+            if rdir_core::is_thumbnail_ext(&entry.ext) {
+                if let Some(bmp) = app.thumbnails.get(&entry.path).cloned() {
+                    let bounds = Rect::from_min_size(body.l, y, body.width().min(180.0), 120.0);
+                    let fit = fit_aspect_rect(bounds, bmp.aspect());
+                    d2d.draw_bitmap(fit, &bmp, if entry.is_hidden { 0.55 } else { 1.0 });
+                    if entry.category == FileCategory::Video {
+                        paint_video_play_badge(d2d, fit);
+                    }
+                    y += fit.height() + 12.0;
+                    drew_visual = true;
+                } else if !app.thumbnails.failed.contains(&entry.path) {
+                    req_thumb = true;
+                }
+            }
+            if !drew_visual {
+                let icon_rect = Rect::from_min_size(body.l, y, 64.0, 64.0);
+                let dir_is_net = rdir_core::is_network_drive_path(&entry.path);
+                let mut drew_shell = false;
+                if let Some(ckey) = shell_icon_cache_key(&entry, dir_is_net) {
+                    if let Some(bmp) = app.shell_icons.get(&ckey, true).cloned() {
+                        let fit = fit_aspect_rect(icon_rect, bmp.aspect());
+                        d2d.draw_bitmap(fit, &bmp, if entry.is_hidden { 0.55 } else { 1.0 });
+                        if entry.category == FileCategory::Shortcut {
+                            paint_shortcut_badge(d2d, fit);
+                        }
+                        drew_shell = true;
+                    } else {
+                        req_icon = Some((ckey, entry.path.clone()));
+                    }
+                }
+                if !drew_shell {
+                    paint_entry_icon(d2d, icon_rect, entry.category, p);
+                }
+                y += 74.0;
+            }
+            if req_thumb {
+                app.request_thumbnail(entry.path.clone(), 180);
+            }
+            if let Some((ckey, path)) = req_icon {
+                app.request_shell_icon(ckey, path, true);
+            }
             let lbl = format!(
                 "Binary file ({})  •  {}",
                 if ext.is_empty() { "unknown" } else { &ext },
@@ -1451,16 +1618,20 @@ pub fn render_preview_pane(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect,
                 p.text_secondary,
             );
         }
-        PreviewData::Error(err) => {
-            d2d.draw_text_wrapped(
-                Rect::from_min_size(body.l, y, body.width(), 80.0),
-                &format!("Preview error: {err}"),
-                TextStyle::Body,
-                TextAlign::Left,
-                p.danger,
-            );
+        5 => {
+            if let PreviewData::Error(ref err) = app.preview.data {
+                d2d.draw_text_wrapped(
+                    Rect::from_min_size(body.l, y, body.width(), 80.0),
+                    &format!("Preview error: {}", rdir_core::sanitize_display_name(err)),
+                    TextStyle::Body,
+                    TextAlign::Left,
+                    p.danger,
+                );
+            }
         }
+        _ => {}
     }
+    d2d.pop_clip();
 }
 
 pub fn render_command_palette(
@@ -1473,10 +1644,9 @@ pub fn render_command_palette(
     if !app.command_palette_open {
         return;
     }
-    d2d.fill_rect(
-        Rect::from_min_size(0.0, 0.0, win_w, win_h),
-        Color::rgba(0, 0, 0, 96),
-    );
+    let screen = Rect::from_min_size(0.0, 0.0, win_w, win_h);
+    d2d.fill_rect(screen, Color::rgba(0, 0, 0, 96));
+    app.push_hit(screen, HitTarget::PaletteClose, None);
 
     let pw = 470.0f32.min((win_w - 32.0).max(260.0));
     let ph = 340.0f32.min((win_h - 120.0).max(200.0));
@@ -1484,6 +1654,7 @@ pub fn render_command_palette(
     d2d.fill_rounded_rect(pr.expand(3.0), 10.0, Color::rgba(0, 0, 0, 56));
     d2d.fill_rounded_rect(pr, 8.0, p.bg_menu);
     d2d.stroke_rounded_rect(pr, 8.0, p.accent, 1.0);
+    app.push_hit(pr, HitTarget::ModalBackdrop, None);
 
     let input_r = Rect::from_min_size(pr.l + 12.0, pr.t + 12.0, pr.width() - 24.0, 30.0);
     d2d.fill_rounded_rect(input_r, 4.0, p.bg_address_box);
@@ -1528,7 +1699,7 @@ pub fn render_command_palette(
         let is_sel = i == app.command_palette_selected;
         if is_sel {
             d2d.fill_rounded_rect(ir, 4.0, p.bg_row_selected);
-        } else if app.is_hovered(ir.intersect(list_r)) {
+        } else if app.is_hovered_overlay(ir.intersect(list_r)) {
             d2d.fill_rounded_rect(ir, 4.0, p.bg_row_hover);
         }
         d2d.draw_text(
@@ -1550,6 +1721,23 @@ pub fn render_command_palette(
         app.push_hit(ir.intersect(list_r), HitTarget::PaletteRun(id), None);
     }
     d2d.pop_clip();
+    if max_s > 0.0 {
+        let track = Rect::from_min_max(
+            list_r.r - 6.0,
+            list_r.t + 2.0,
+            list_r.r - 2.0,
+            list_r.b - 2.0,
+        );
+        let th = track.height();
+        let thumb_h = ((list_r.height() / content_h) * th).clamp(24.0, th);
+        let ratio = (app.palette_scroll_y / max_s).clamp(0.0, 1.0);
+        let thumb_t = track.t + ratio * (th - thumb_h);
+        d2d.fill_rounded_rect(
+            Rect::from_min_size(track.l, thumb_t, track.width(), thumb_h),
+            2.0,
+            p.text_disabled.with_alpha(160),
+        );
+    }
 
     d2d.draw_text(
         Rect::from_min_size(pr.l + 14.0, pr.b - 28.0, pr.width() - 90.0, 20.0),
@@ -1585,7 +1773,17 @@ pub fn render_dialogs(
         DialogKind::ConfirmCloseWithTasks => ("File Operation in Progress", 430.0, 160.0),
         DialogKind::OpErrorReport { .. } => ("Operation Completed With Errors", 490.0, 310.0),
         DialogKind::ConfirmUncNavigation { .. } => ("Open Network Location", 440.0, 190.0),
-        DialogKind::ConfirmUncTransfer { .. } => ("Confirm Network Transfer", 460.0, 250.0),
+        DialogKind::ConfirmUncTransfer { .. } => ("Confirm Network Transfer", 460.0, 265.0),
+        DialogKind::ConfirmUncArchive { is_extract, .. } => (
+            if *is_extract {
+                "Confirm Network Extraction"
+            } else {
+                "Confirm Network Archive"
+            },
+            460.0,
+            210.0,
+        ),
+        DialogKind::ConfirmRemoteShortcut { .. } => ("Open Remote Shortcut?", 460.0, 200.0),
         DialogKind::ConfirmExtensionChange { .. } => ("Change File Extension?", 430.0, 160.0),
         DialogKind::ResolveConflict { .. } => ("Replace or Skip Files", 460.0, 240.0),
         DialogKind::Properties { entry, .. } => {
@@ -1603,6 +1801,7 @@ pub fn render_dialogs(
     d2d.fill_rounded_rect(dr.expand(4.0), 10.0, Color::rgba(0, 0, 0, 70));
     d2d.fill_rounded_rect(dr, 8.0, p.bg_menu);
     d2d.stroke_rounded_rect(dr, 8.0, p.border, 1.0);
+    d2d.push_clip(dr);
 
     let title_text = match &dialog {
         DialogKind::Properties { entry, .. } => format!(
@@ -1652,7 +1851,9 @@ pub fn render_dialogs(
             let ok_r = Rect::from_min_size(dr.r - 178.0, btn_y, 76.0, 28.0);
             let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, ok_r, "Create", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             draw_button(app, d2d, cn_r, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
             app.push_hit(
                 ok_r,
                 HitTarget::DialogConfirmCreate { parent, is_dir },
@@ -1712,7 +1913,9 @@ pub fn render_dialogs(
             let ok_r = Rect::from_min_size(dr.r - 178.0, btn_y, 76.0, 28.0);
             let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, ok_r, "Yes", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             draw_button(app, d2d, cn_r, "No", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
             app.push_hit(ok_r, HitTarget::DialogConfirmTrash(paths), None);
             app.push_hit(cn_r, HitTarget::DialogClose, None);
         }
@@ -1756,10 +1959,21 @@ pub fn render_dialogs(
                 );
                 y += 17.0;
             }
+            if paths.len() > 5 {
+                d2d.draw_text(
+                    Rect::from_min_size(body.l + 4.0, y, body.width() - 4.0, 17.0),
+                    &format!("... and {} more", paths.len() - 5),
+                    TextStyle::Small,
+                    TextAlign::Left,
+                    p.text_muted,
+                );
+            }
             let ok_r = Rect::from_min_size(dr.r - 208.0, btn_y, 106.0, 28.0);
             let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_danger_button(app, d2d, ok_r, "Delete forever", p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             draw_button(app, d2d, cn_r, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
             app.push_hit(ok_r, HitTarget::DialogConfirmPermDelete(paths), None);
             app.push_hit(cn_r, HitTarget::DialogClose, None);
         }
@@ -1774,7 +1988,9 @@ pub fn render_dialogs(
             let keep_r = Rect::from_min_size(dr.r - 280.0, btn_y, 120.0, 28.0);
             let exit_r = Rect::from_min_size(dr.r - 152.0, btn_y, 134.0, 28.0);
             draw_button(app, d2d, keep_r, "Keep RDir open", false, p);
+            draw_dialog_focus_ring(app, d2d, keep_r, 0, p);
             draw_danger_button(app, d2d, exit_r, "Cancel tasks & exit", p);
+            draw_dialog_focus_ring(app, d2d, exit_r, 1, p);
             app.push_hit(keep_r, HitTarget::DialogClose, None);
             app.push_hit(exit_r, HitTarget::DialogConfirmForceClose, None);
         }
@@ -1793,16 +2009,26 @@ pub fn render_dialogs(
             for err in errors.iter().take(12) {
                 d2d.draw_text(
                     Rect::from_min_size(list_r.l + 8.0, y, list_r.width() - 16.0, 18.0),
-                    &format!("• {err}"),
+                    &format!("• {}", rdir_core::sanitize_display_name(err)),
                     TextStyle::Small,
                     TextAlign::Left,
                     p.text_secondary,
                 );
                 y += 18.0;
             }
+            if errors.len() > 12 {
+                d2d.draw_text(
+                    Rect::from_min_size(list_r.l + 8.0, y, list_r.width() - 16.0, 18.0),
+                    &format!("... and {} more", errors.len() - 12),
+                    TextStyle::Small,
+                    TextAlign::Left,
+                    p.text_muted,
+                );
+            }
             d2d.pop_clip();
             let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, cn_r, "Close", true, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 0, p);
             app.push_hit(cn_r, HitTarget::DialogClose, None);
         }
         DialogKind::ConfirmUncNavigation {
@@ -1819,7 +2045,7 @@ pub fn render_dialogs(
             );
             d2d.draw_text(
                 Rect::from_min_size(body.l, body.t + 40.0, body.width(), 20.0),
-                &path.to_string_lossy(),
+                &rdir_core::sanitize_display_name(&path.to_string_lossy()),
                 TextStyle::Mono,
                 TextAlign::Left,
                 p.accent,
@@ -1834,7 +2060,9 @@ pub fn render_dialogs(
             let ok_r = Rect::from_min_size(dr.r - 178.0, btn_y, 76.0, 28.0);
             let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, ok_r, "Open", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             draw_button(app, d2d, cn_r, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
             app.push_hit(
                 ok_r,
                 HitTarget::DialogConfirmUncNav {
@@ -1864,13 +2092,35 @@ pub fn render_dialogs(
                 p.text_primary,
             );
             let mut y = body.t + 40.0;
-            for sp in sources.iter().take(3) {
+            let mut prioritized: Vec<&std::path::PathBuf> = sources
+                .iter()
+                .filter(|s| rdir_core::is_unc_path(s))
+                .collect();
+            for s in &sources {
+                if !rdir_core::is_unc_path(s) {
+                    prioritized.push(s);
+                }
+            }
+            for sp in prioritized.iter().take(3) {
                 d2d.draw_text(
                     Rect::from_min_size(body.l, y, body.width(), 16.0),
-                    &format!("• {}", truncate_str(&sp.to_string_lossy(), 52)),
+                    &format!(
+                        "• {}",
+                        truncate_str(&rdir_core::sanitize_display_name(&sp.to_string_lossy()), 52)
+                    ),
                     TextStyle::Mono,
                     TextAlign::Left,
                     p.text_secondary,
+                );
+                y += 17.0;
+            }
+            if sources.len() > 3 {
+                d2d.draw_text(
+                    Rect::from_min_size(body.l, y, body.width(), 16.0),
+                    &format!("... and {} more", sources.len() - 3),
+                    TextStyle::Small,
+                    TextAlign::Left,
+                    p.text_muted,
                 );
                 y += 17.0;
             }
@@ -1878,7 +2128,10 @@ pub fn render_dialogs(
                 Rect::from_min_size(body.l, y + 6.0, body.width(), 16.0),
                 &format!(
                     "Destination: {}",
-                    truncate_str(&dest_dir.to_string_lossy(), 44)
+                    truncate_str(
+                        &rdir_core::sanitize_display_name(&dest_dir.to_string_lossy()),
+                        44
+                    )
                 ),
                 TextStyle::Mono,
                 TextAlign::Left,
@@ -1887,7 +2140,9 @@ pub fn render_dialogs(
             let ok_r = Rect::from_min_size(dr.r - 186.0, btn_y, 84.0, 28.0);
             let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, ok_r, "Continue", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             draw_button(app, d2d, cn_r, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
             app.push_hit(
                 ok_r,
                 HitTarget::DialogConfirmUncTransfer {
@@ -1900,6 +2155,101 @@ pub fn render_dialogs(
             );
             app.push_hit(cn_r, HitTarget::DialogClose, None);
         }
+        DialogKind::ConfirmUncArchive {
+            is_extract,
+            sources,
+            dest_dir,
+        } => {
+            let msg = if is_extract {
+                "Extracting an archive involving a remote network path will authenticate with the server:"
+            } else {
+                "Compressing items involving a remote network path will authenticate with the server:"
+            };
+            d2d.draw_text_wrapped(
+                Rect::from_min_size(body.l, body.t, body.width(), 34.0),
+                msg,
+                TextStyle::Body,
+                TextAlign::Left,
+                p.text_primary,
+            );
+            let mut ay = body.t + 38.0;
+            for sp in sources.iter().filter(|s| rdir_core::is_unc_path(s)).take(2) {
+                d2d.draw_text(
+                    Rect::from_min_size(body.l, ay, body.width(), 16.0),
+                    &format!(
+                        "• {}",
+                        truncate_str(&rdir_core::sanitize_display_name(&sp.to_string_lossy()), 52)
+                    ),
+                    TextStyle::Mono,
+                    TextAlign::Left,
+                    p.text_secondary,
+                );
+                ay += 17.0;
+            }
+            d2d.draw_text(
+                Rect::from_min_size(body.l, ay, body.width(), 18.0),
+                &format!(
+                    "Destination: {}",
+                    truncate_str(
+                        &rdir_core::sanitize_display_name(&dest_dir.to_string_lossy()),
+                        42
+                    )
+                ),
+                TextStyle::Mono,
+                TextAlign::Left,
+                p.accent,
+            );
+            d2d.draw_text(
+                Rect::from_min_size(body.l, ay + 20.0, body.width(), 18.0),
+                "Only continue if you trust this server.",
+                TextStyle::Small,
+                TextAlign::Left,
+                p.text_muted,
+            );
+            let ok_r = Rect::from_min_size(dr.r - 186.0, btn_y, 84.0, 28.0);
+            let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
+            draw_button(app, d2d, ok_r, "Continue", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
+            draw_button(app, d2d, cn_r, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
+            app.push_hit(
+                ok_r,
+                HitTarget::DialogConfirmUncArchive {
+                    is_extract,
+                    sources,
+                    dest_dir,
+                },
+                None,
+            );
+            app.push_hit(cn_r, HitTarget::DialogClose, None);
+        }
+        DialogKind::ConfirmRemoteShortcut { path } => {
+            d2d.draw_text_wrapped(
+                Rect::from_min_size(body.l, body.t, body.width(), 38.0),
+                "This shortcut contains a remote or network reference (URL/UNC/protocol handler). Opening it may contact an external server.",
+                TextStyle::Body,
+                TextAlign::Left,
+                p.text_primary,
+            );
+            d2d.draw_text(
+                Rect::from_min_size(body.l, body.t + 46.0, body.width(), 18.0),
+                &truncate_str(
+                    &rdir_core::sanitize_display_name(&path.to_string_lossy()),
+                    54,
+                ),
+                TextStyle::Mono,
+                TextAlign::Left,
+                p.accent,
+            );
+            let ok_r = Rect::from_min_size(dr.r - 178.0, btn_y, 76.0, 28.0);
+            let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
+            draw_button(app, d2d, ok_r, "Open", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
+            draw_button(app, d2d, cn_r, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
+            app.push_hit(ok_r, HitTarget::DialogConfirmRemoteShortcut(path), None);
+            app.push_hit(cn_r, HitTarget::DialogClose, None);
+        }
         DialogKind::ConfirmExtensionChange {
             pane,
             path,
@@ -1907,9 +2257,11 @@ pub fn render_dialogs(
             old_ext,
             new_ext,
         } => {
+            let safe_old = rdir_core::sanitize_display_name(&old_ext);
+            let safe_new = rdir_core::sanitize_display_name(&new_ext);
             d2d.draw_text_wrapped(
                 body,
-                &format!("Changing extension from '.{old_ext}' to '.{new_ext}' may make the file unusable or change how it opens."),
+                &format!("Changing extension from '.{safe_old}' to '.{safe_new}' may make the file unusable or change how it opens."),
                 TextStyle::Body,
                 TextAlign::Left,
                 p.text_primary,
@@ -1917,7 +2269,9 @@ pub fn render_dialogs(
             let ok_r = Rect::from_min_size(dr.r - 178.0, btn_y, 76.0, 28.0);
             let cn_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, ok_r, "Change", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             draw_button(app, d2d, cn_r, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, cn_r, 1, p);
             app.push_hit(
                 ok_r,
                 HitTarget::DialogConfirmExtChange {
@@ -1951,7 +2305,7 @@ pub fn render_dialogs(
             for name in conflicts.iter().take(5) {
                 d2d.draw_text(
                     Rect::from_min_size(body.l + 4.0, y, body.width() - 4.0, 17.0),
-                    &format!("• {name}"),
+                    &format!("• {}", rdir_core::sanitize_display_name(name)),
                     TextStyle::Small,
                     TextAlign::Left,
                     p.text_secondary,
@@ -1963,9 +2317,13 @@ pub fn render_dialogs(
             let s_btn = Rect::from_min_size(k_btn.r + 8.0, btn_y, 72.0, 28.0);
             let c_btn = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, r_btn, "Replace", true, p);
+            draw_dialog_focus_ring(app, d2d, r_btn, 0, p);
             draw_button(app, d2d, k_btn, "Keep both", false, p);
+            draw_dialog_focus_ring(app, d2d, k_btn, 1, p);
             draw_button(app, d2d, s_btn, "Skip", false, p);
+            draw_dialog_focus_ring(app, d2d, s_btn, 2, p);
             draw_button(app, d2d, c_btn, "Cancel", false, p);
+            draw_dialog_focus_ring(app, d2d, c_btn, 3, p);
             app.push_hit(
                 r_btn,
                 HitTarget::DialogConflict {
@@ -2004,7 +2362,10 @@ pub fn render_dialogs(
         DialogKind::Properties { entry, dir_size } => {
             let rows = [
                 ("Name:", entry.safe_display_name()),
-                ("Location:", entry.path.to_string_lossy().into_owned()),
+                (
+                    "Location:",
+                    rdir_core::sanitize_display_name(&entry.path.to_string_lossy()),
+                ),
                 ("Type:", entry.kind_label().to_string()),
                 ("Modified:", entry.modified_label.clone()),
                 (
@@ -2018,7 +2379,8 @@ pub fn render_dialogs(
                 ),
             ];
             let mut y = body.t;
-            for (k, v) in rows {
+            for (i, (k, v)) in rows.into_iter().enumerate() {
+                let is_loc = i == 1;
                 d2d.draw_text(
                     Rect::from_min_size(body.l, y, 80.0, 20.0),
                     k,
@@ -2026,13 +2388,27 @@ pub fn render_dialogs(
                     TextAlign::Left,
                     p.text_secondary,
                 );
+                let val_r = if is_loc {
+                    body.width() - 140.0
+                } else {
+                    body.width() - 84.0
+                };
                 d2d.draw_text(
-                    Rect::from_min_size(body.l + 84.0, y, body.width() - 84.0, 20.0),
+                    Rect::from_min_size(body.l + 84.0, y, val_r.max(60.0), 20.0),
                     &v,
                     TextStyle::Body,
                     TextAlign::Left,
                     p.text_primary,
                 );
+                if is_loc {
+                    let cp_r = Rect::from_min_size(body.r - 52.0, y - 1.0, 52.0, 22.0);
+                    draw_button(app, d2d, cp_r, "Copy", false, p);
+                    app.push_hit(
+                        cp_r,
+                        HitTarget::CopyText(entry.path.to_string_lossy().into_owned()),
+                        Some("Copy full path"),
+                    );
+                }
                 y += 24.0;
             }
             d2d.draw_text(
@@ -2071,6 +2447,7 @@ pub fn render_dialogs(
             }
             let ok_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, ok_r, "OK", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             app.push_hit(ok_r, HitTarget::DialogClose, None);
         }
         DialogKind::About => {
@@ -2100,9 +2477,11 @@ pub fn render_dialogs(
             );
             let ok_r = Rect::from_min_size(dr.r - 94.0, btn_y, 76.0, 28.0);
             draw_button(app, d2d, ok_r, "Close", true, p);
+            draw_dialog_focus_ring(app, d2d, ok_r, 0, p);
             app.push_hit(ok_r, HitTarget::DialogClose, None);
         }
     }
+    d2d.pop_clip();
 }
 
 pub fn render_progress_toast(
@@ -2147,7 +2526,7 @@ pub fn render_progress_toast(
     for (id, label, frac, cur) in tasks {
         d2d.draw_text(
             Rect::from_min_size(tr.l + 12.0, y, w - 76.0, 18.0),
-            &label,
+            &rdir_core::sanitize_display_name(&label),
             TextStyle::BodyBold,
             TextAlign::Left,
             p.text_primary,
@@ -2168,7 +2547,7 @@ pub fn render_progress_toast(
         if !cur.is_empty() {
             d2d.draw_text(
                 Rect::from_min_size(tr.l + 12.0, y + 30.0, w - 24.0, 14.0),
-                &cur,
+                &rdir_core::sanitize_display_name(&cur),
                 TextStyle::Tiny,
                 TextAlign::Left,
                 p.text_muted,
@@ -2203,6 +2582,18 @@ pub fn render_drag_ghost(app: &RDirApp, d2d: &D2dRenderer, p: &Palette) {
     );
 }
 
+fn draw_dialog_focus_ring(
+    app: &RDirApp,
+    d2d: &D2dRenderer,
+    rect: Rect,
+    btn_idx: usize,
+    p: &Palette,
+) {
+    if app.dialog_focus_used && app.dialog_focus_idx == btn_idx {
+        d2d.stroke_rounded_rect(rect.expand(2.0), 5.0, p.accent, 2.0);
+    }
+}
+
 fn draw_button(
     app: &RDirApp,
     d2d: &D2dRenderer,
@@ -2211,7 +2602,7 @@ fn draw_button(
     primary: bool,
     p: &Palette,
 ) {
-    let hov = app.is_hovered(rect);
+    let hov = app.is_hovered_overlay(rect);
     let bg = if primary {
         if hov {
             p.accent
@@ -2224,8 +2615,12 @@ fn draw_button(
         p.bg_card
     };
     let border = if primary { p.accent } else { p.border };
-    let fg = if primary && hov && p.is_dark() {
-        Color::rgb(12, 18, 26)
+    let fg = if primary && hov {
+        if p.is_dark() {
+            Color::rgb(12, 18, 26)
+        } else {
+            Color::WHITE
+        }
     } else {
         p.text_primary
     };
@@ -2235,7 +2630,7 @@ fn draw_button(
 }
 
 fn draw_danger_button(app: &RDirApp, d2d: &D2dRenderer, rect: Rect, label: &str, p: &Palette) {
-    let hov = app.is_hovered(rect);
+    let hov = app.is_hovered_overlay(rect);
     d2d.fill_rounded_rect(rect, 4.0, if hov { p.close_hover } else { p.bg_card });
     d2d.stroke_rounded_rect(rect, 4.0, p.danger, 1.0);
     d2d.draw_text(
@@ -2344,11 +2739,16 @@ pub fn build_entry_context_menu(
             ));
         }
     }
+    let copy_paths_joined = sel_paths
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\r\n");
     items.push(MenuItem::item(
         "Copy as path",
         "",
         false,
-        MenuAction::CopyText(entry.path.to_string_lossy().into_owned()),
+        MenuAction::CopyText(copy_paths_joined),
     ));
     items.push(MenuItem::item(
         "Rename",

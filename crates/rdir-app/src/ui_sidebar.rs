@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use rdir_core::FileCategory;
 
-use crate::app::{HitTarget, RDirApp, ScrollTarget};
+use crate::app::{ActiveDrag, HitTarget, RDirApp, ScrollTarget};
 use crate::d2d::D2dRenderer;
 use crate::geom::{Pt, Rect, TextAlign, TextStyle};
 use crate::icons::{
@@ -65,7 +65,7 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
             continue;
         }
         rows.push(SidebarRow::QuickAccess {
-            label: item.label.clone(),
+            label: rdir_core::sanitize_display_name(&item.label),
             path: item.path.clone(),
         });
     }
@@ -99,7 +99,7 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
                 .starts_with("C:");
             let expanded = app.nav_tree.expanded.contains(&drv.root);
             rows.push(SidebarRow::Drive {
-                label: drv.display_name(),
+                label: rdir_core::sanitize_display_name(&drv.display_name()),
                 path: drv.root.clone(),
                 is_sys,
                 expanded,
@@ -167,6 +167,7 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
                     false,
                     false,
                     active,
+                    false,
                     "Home",
                     false,
                     p,
@@ -191,6 +192,7 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
                     false,
                     false,
                     active,
+                    true,
                     &lbl,
                     true,
                     p,
@@ -206,7 +208,13 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
                 let rr = Rect::from_min_size(rect.l + pad_x, y, inner_w, row_h);
                 let active = matches!(&current_loc, TabLocation::Dir(d) if d == &path);
                 let hov = app.is_hovered(rr.intersect(clip));
-                if active || hov {
+                let drop_hi = hov && matches!(app.active_drag, ActiveDrag::ItemDrag(_));
+                if drop_hi {
+                    d2d.fill_rounded_rect(rr, 4.0, p.bg_row_selected);
+                    d2d.stroke_rounded_rect(rr, 4.0, p.accent, 1.0);
+                } else if active {
+                    d2d.fill_rounded_rect(rr, 4.0, p.bg_row_selected);
+                } else if hov {
                     d2d.fill_rounded_rect(rr, 4.0, p.bg_row_hover);
                 }
                 if active {
@@ -248,6 +256,7 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
                     true,
                     expanded,
                     active,
+                    false,
                     "This PC",
                     false,
                     p,
@@ -279,6 +288,7 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
                     true,
                     expanded,
                     active,
+                    true,
                     &label,
                     false,
                     p,
@@ -301,15 +311,17 @@ pub fn render_sidebar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p: &
             } => {
                 let rr = Rect::from_min_size(rect.l + pad_x, y, inner_w, row_h);
                 let active = matches!(&current_loc, TabLocation::Dir(d) if d == &path);
+                let has_chev = depth < 8;
                 let chev = draw_nav_row(
                     app,
                     d2d,
                     rr,
                     clip,
                     depth,
-                    true,
+                    has_chev,
                     expanded,
                     active,
+                    true,
                     &name,
                     false,
                     p,
@@ -373,7 +385,7 @@ fn collect_tree_children(app: &RDirApp, parent: &PathBuf, depth: usize, out: &mu
     for (name, path) in children {
         let expanded = app.nav_tree.expanded.contains(path);
         out.push(SidebarRow::Folder {
-            name: name.clone(),
+            name: rdir_core::sanitize_display_name(name),
             path: path.clone(),
             depth,
             expanded,
@@ -394,13 +406,20 @@ fn draw_nav_row(
     has_chev: bool,
     expanded: bool,
     active: bool,
+    accepts_drop: bool,
     label: &str,
     show_pin: bool,
     p: &Palette,
     paint_icon: impl FnOnce(&D2dRenderer, Rect),
 ) -> Option<Rect> {
     let hov = app.is_hovered(rr.intersect(clip));
-    if active || hov {
+    let drop_hi = accepts_drop && hov && matches!(app.active_drag, ActiveDrag::ItemDrag(_));
+    if drop_hi {
+        d2d.fill_rounded_rect(rr, 4.0, p.bg_row_selected);
+        d2d.stroke_rounded_rect(rr, 4.0, p.accent, 1.0);
+    } else if active {
+        d2d.fill_rounded_rect(rr, 4.0, p.bg_row_selected);
+    } else if hov {
         d2d.fill_rounded_rect(rr, 4.0, p.bg_row_hover);
     }
     if active {

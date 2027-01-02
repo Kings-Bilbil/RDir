@@ -2,7 +2,7 @@
   <img src="docs/media/rdir-logo.png" alt="RDir Logo" width="128" />
 </p>
 
-<h1 align="center">RDir v2.0</h1>
+<h1 align="center">RDir v2.1</h1>
 
 **RDir** is an ultra-fast, lightweight, open-source file explorer **built exclusively for Windows (Windows 10 / 11 64-bit)** in **pure Rust** using native **Win32, Direct2D & DirectWrite** — no WebView, no Electron, no DirectX 12 GPU bloat, and no background bloat — featuring a **Windows 11 File Explorer (Fluent)** interface designed for daily use.
 
@@ -19,7 +19,7 @@ Created by **[Kings-Bilbil](https://github.com/Kings-Bilbil)** and released unde
 - **Tiny & Native:** Single **~3.2 MB** executable (`rdir.exe`) using **~11 MB Private Working Set RAM** at idle/Home (measured on Windows 11, lighter than stock File Explorer), zero WebView2/Chromium, zero DirectX 12 GPU driver bloat — available as both a **per-user Windows Installer** (`setup.exe`, no admin required) and a **portable** `.zip` / `.exe`.
 - **100% Offline & Private:** Zero telemetry, zero analytics, zero updater pings, zero background network calls.
 - **Safe by Default:** Deletes go to the OS Recycle Bin/Trash; overwrites write atomically to a temp sibling file with `sync_data()`; permanent deletion requires explicit confirmation.
-- **Security Hardened:** Built-in protections against DLL hijacking, zero-click SMB/NTLM leaks, unconfirmed UNC/device paths, zip-slip, multi-entry zip bombs, destination NTFS junction traversal, and BiDi filename spoofing.
+- **Security Hardened:** Built-in protections against DLL hijacking (`SetDefaultDllDirectories` + `SetDllDirectoryW("")`, `/DEPENDENTLOADFLAG:0x800`, CFG, `/CETCOMPAT`, `overflow-checks = true`, verified post-build with `dumpbin` in CI & Release), zero-click SMB/NTLM leaks, unconfirmed UNC/device paths, CWD binary hijacking in the Address Bar, zip-slip, multi-entry zip bombs, destination NTFS junction traversal, and BiDi/invisible filename spoofing.
 
 ---
 
@@ -62,7 +62,7 @@ Get-Content .\SHA256SUMS.txt
 
 Confirm the printed SHA-256 hash matches the corresponding line in `SHA256SUMS.txt`.
 
-- **VirusTotal Scan (`v1.0.0` `rdir.exe`):** [View VirusTotal report](https://www.virustotal.com/gui/file/3f9cda92d60117688e0f57e11f9ed4e018998cda9f92172ea7e5f41f9470e5ff) (SHA-256: `3f9cda92d60117688e0f57e11f9ed4e018998cda9f92172ea7e5f41f9470e5ff`)
+- **Integrity Verification:** Every official release includes `SHA256SUMS.txt` and GitHub build-provenance attestations (`actions/attest-build-provenance`). Always compare the printed SHA-256 hash against the matching line in the release's `SHA256SUMS.txt`.
 
 ### 3. Install or Extract
 - **Installer:** Double-click `RDir-vX.Y.Z-windows-x64-setup.exe` and follow the wizard.
@@ -104,9 +104,9 @@ Confirm the printed SHA-256 hash matches the corresponding line in `SHA256SUMS.t
 
 ### Windows 11 Fluent Interface
 - **Integrated Tab Strip:** Drag tabs to reorder, middle-click folders/sidebar items to open in a new tab, right-click tabs for *New / Duplicate / Reopen closed / Close others*, `Ctrl+1..9`, `Ctrl+Shift+T`, borderless caption controls, and smooth edge resizing.
-- **Navigation Bar:** `Back`, `Forward`, `Up`, `Refresh`, mouse side buttons (`Back`/`Forward`), editable breadcrumb address pill (`Ctrl+L`), and live top-right **Search** box (`Ctrl+F`).
+- **Navigation Bar:** `Back`, `Forward`, `Up`, `Refresh`, mouse side buttons (`Back`/`Forward`), editable **File Explorer-style Address Bar (`Ctrl+L`)**, and live top-right **Search** box (`Ctrl+F`).
 - **Command Bar:** `+ New`, `Cut`, `Copy`, `Paste`, `Rename`, `Copy path`, `Delete`, `Sort`, `View`, `•••` (*Undo / Redo*), plus quick toggles for **Dual-Pane (`F3`)**, **Preview Pane (`Alt+P`)**, **Command Palette (`Ctrl+K`)**, and **Dark / Light Theme**.
-- **Home & This PC:** Opens directly to **Home** on normal startup (matching Windows 11 File Explorer), with Quick Access cards, custom pinned bookmarks (`Ctrl+D`), and Windows 11 drive capacity bars. Passing a folder path on the command line opens that folder directly.
+- **Home & This PC:** Always opens cleanly to **Home** on normal startup — with **no Preview Pane and no Dual-Pane** open — displaying Quick Access cards, custom pinned bookmarks (`Ctrl+D`), and Windows 11 drive capacity bars. Passing a folder path on the command line opens that folder directly.
 - **Left Navigation Pane:** Active accent pill, Quick Access shortcuts, user bookmarks, and lazy-expandable `This PC` folder tree.
 - **Status Bar:** Item count, selection summary, active drive free space, load time (ms), and quick Details / Large Icons toggle.
 
@@ -139,7 +139,8 @@ RDir goes beyond the stock Windows File Explorer with three integrated productiv
 - **Conflict Resolution Dialog:** *Replace*, *Keep both (auto-rename)*, or *Skip* for duplicate names (including intra-batch duplicates from Search results).
 - **Natural Sorting:** Orders numbered filenames logically (`img2.jpg` before `img10.jpg`).
 - **Smart Inline Rename (`F2`):** Selects only the filename stem, warns before changing file extensions, and blocks Windows reserved names (`CON`, `NUL`, `COM1..9`, `LPT1..9`).
-- **Native Shell Icons, Video/Media Thumbnails & "Open with...":** Renders authentic Windows Shell thumbnails for videos, extended image formats, PDFs, and audio cover art (`IShellItemImageFactory`), high-resolution file-type icons with Fluent category fallbacks instead of blank white paper (with safe offline probing for risky shortcuts and non-allowlisted extensions, and no probing on UNC/network paths), and invokes native `SHOpenWithDialog` off the UI thread.
+- **File Explorer-Style Address Bar (`Ctrl+L`):** Type paths, environment variables (`%APPDATA%`, `%TEMP%`, `~`), `shell:` folder aliases (`shell:startup`, `shell:downloads`, `shell:appdata`, `shell:temp`), terminals (`cmd`, `powershell`, `pwsh`, `wt` — opening directly in the active folder), apps with optional arguments (`notepad`, `calc`, `regedit`, `services.msc`, `code .`, and any `PATH` or Registry `App Paths` app), filenames in the current folder, `ms-settings:`, or `http(s)://` URLs — strictly resolving bare commands from trusted locations (`System32`, `%SystemRoot%`, absolute non-UNC `PATH`, `App Paths`) and never from the current folder to block CWD binary planting.
+- **Native Shell Icons, Video/Media Thumbnails & "Open with...":** Renders authentic Windows 11 icons via `IShellItemImageFactory(SIIGBF_ICONONLY)` for `.exe`, `.lnk`, `.msi`/`.msix`/`.appx`, `.ico`, safe local `.url` shortcuts, Windows 11 App Execution Aliases, and verified-local custom `desktop.ini` folders (`Desktop`, `Downloads`, `Documents`, `Pictures`, `Videos`, etc.), plus authentic thumbnails for videos, extended image/design/3D formats, Office docs (when a handler is installed), PDFs, and audio cover art (`SIIGBF_THUMBNAILONLY`) — shown consistently across Details, Compact, Grid, Search, and Preview Pane. Safe offline guards remain enforced for remote/UNC paths, symlinks, cloud-only placeholders, and shortcuts/`desktop.ini` referencing remote hosts or unknown env-vars. Invokes native `SHOpenWithDialog` off the UI thread.
 - **Virtualized Views:** `Details`, `Compact`, `Medium icons`, `Large icons`, and `Extra large icons` with lazy LRU-cached image and media thumbnails, resizable columns, marquee/lasso selection, and **type-ahead quick jump**.
 
 ### Limitations vs. Built-in Windows Explorer
@@ -181,7 +182,7 @@ Settings (window size, dual-pane split ratio, column widths, theme, view mode, s
 %APPDATA%\RDir\RDir\config.json
 ```
 
-Malformed or out-of-range values are automatically sanitized on load. RDir always opens directly to **Home** on normal startup unless launched with a folder path argument (and UNC network paths require confirmation and are never auto-opened).
+Malformed or out-of-range values are automatically sanitized on load. RDir always opens cleanly to **Home** on normal startup without Preview Pane or Dual-Pane open unless launched with a folder path argument (and UNC network paths require confirmation and are never auto-opened).
 
 ---
 
@@ -189,6 +190,8 @@ Malformed or out-of-range values are automatically sanitized on load. RDir alway
 
 ```text
 RDir/
+├── .cargo/
+│   └── config.toml     # Enables MSVC Control Flow Guard (-C control-flow-guard)
 ├── .github/workflows/
 │   ├── ci.yml          # Format, clippy, tests, release build (CFG), installer & cargo audit
 │   └── release.yml     # Automated Windows x64 installer, portable zip + SHA256SUMS.txt Release
@@ -225,7 +228,7 @@ RDir/
 │           ├── geom.rs       # Geometry, color, modifier & text style primitives
 │           ├── theme.rs      # Windows 11 24H2 Dark/Light color palettes
 │           ├── icons.rs      # Fluent layered folder, location, video & UI icons
-│           ├── text_input.rs # Native DirectWrite editable text input with IME/selection
+│           ├── text_input.rs # Native DirectWrite editable text input with IME/Emoji & undo/redo
 │           ├── menu.rs       # Fluent rounded popup & context menus
 │           ├── state.rs      # TabLocation, dialogs, LRU bitmap caches, selection
 │           ├── worker.rs     # Bounded thread pools & PostMessageW wakeup queue
@@ -261,8 +264,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 
-# Build optimized release binary (MSVC recommended with CFG)
-$env:RUSTFLAGS = "-C control-flow-guard"   # MSVC only
+# Build optimized release binary (MSVC automatically enables CFG via .cargo/config.toml)
 cargo build --release -p rdir-app --locked
 ```
 

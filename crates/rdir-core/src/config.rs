@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub sidebar_width: f32,
     pub view_mode: ViewMode,
     pub dual_split_ratio: f32,
+    pub preview_width: f32,
     pub window_width: f32,
     pub window_height: f32,
     pub col_name_width: f32,
@@ -52,6 +53,7 @@ impl Default for AppConfig {
             sidebar_width: 224.0,
             view_mode: ViewMode::Details,
             dual_split_ratio: 0.5,
+            preview_width: 310.0,
             window_width: 1160.0,
             window_height: 660.0,
             col_name_width: 340.0,
@@ -78,6 +80,7 @@ impl AppConfig {
         };
         sanitize_f32(&mut self.sidebar_width, d.sidebar_width, 170.0, 360.0);
         sanitize_f32(&mut self.dual_split_ratio, d.dual_split_ratio, 0.25, 0.75);
+        sanitize_f32(&mut self.preview_width, d.preview_width, 220.0, 520.0);
         sanitize_f32(&mut self.window_width, d.window_width, 780.0, 2400.0);
         sanitize_f32(&mut self.window_height, d.window_height, 440.0, 1400.0);
         sanitize_f32(&mut self.col_name_width, d.col_name_width, 140.0, 900.0);
@@ -93,13 +96,38 @@ impl AppConfig {
         {
             self.last_dir = None;
         }
-        self.bookmarks.retain(|b| !crate::platform::is_unc_path(b));
+        let mut cleaned_bm: Vec<PathBuf> = Vec::with_capacity(self.bookmarks.len());
+        for b in self.bookmarks.drain(..) {
+            if crate::platform::is_unc_path(&b) {
+                continue;
+            }
+            let fixed = repair_drive_relative_path(&b);
+            if !cleaned_bm.iter().any(|existing| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&fixed.to_string_lossy())
+            }) {
+                cleaned_bm.push(fixed);
+            }
+        }
+        self.bookmarks = cleaned_bm;
+        const MAX_BOOKMARKS: usize = 200;
+        if self.bookmarks.len() > MAX_BOOKMARKS {
+            self.bookmarks.truncate(MAX_BOOKMARKS);
+        }
     }
 
     pub fn load() -> Self {
+        const MAX_CONFIG_BYTES: u64 = 1_048_576;
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
+        let Ok(meta) = fs::metadata(&path) else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            return Self::default();
+        }
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
@@ -127,7 +155,7 @@ impl AppConfig {
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!("config.{}.{}.tmp", std::process::id(), seq));
 
-        let written = fs::File::create(&tmp_path).and_then(|mut f| {
+        let written = fs::File::create_new(&tmp_path).and_then(|mut f| {
             f.write_all(json.as_bytes())?;
             f.sync_data()
         });
@@ -178,6 +206,22 @@ fn replace_file_atomic(tmp: &std::path::Path, dst: &std::path::Path) -> std::io:
     fs::rename(tmp, dst)
 }
 
+/// Repairs malformed legacy drive-relative paths like `"E:Demo"` into `"E:\Demo"`.
+fn repair_drive_relative_path(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] != b'\\'
+        && bytes[2] != b'/'
+    {
+        PathBuf::from(format!("{}:\\{}", &raw[..1], &raw[2..]))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +235,8 @@ mod tests {
             last_dir: Some(PathBuf::from(r"\\evil-server\share")),
             bookmarks: vec![
                 PathBuf::from(r"C:\Users\Demo"),
+                PathBuf::from(r"E:Demo"),
+                PathBuf::from(r"e:\demo"),
                 PathBuf::from(r"\\evil\share"),
             ],
             ..AppConfig::default()
@@ -200,6 +246,9 @@ mod tests {
         assert_eq!(cfg.dual_split_ratio, 0.75);
         assert_eq!(cfg.window_width, 780.0);
         assert!(cfg.last_dir.is_none());
-        assert_eq!(cfg.bookmarks, vec![PathBuf::from(r"C:\Users\Demo")]);
+        assert_eq!(
+            cfg.bookmarks,
+            vec![PathBuf::from(r"C:\Users\Demo"), PathBuf::from(r"E:\Demo")]
+        );
     }
 }

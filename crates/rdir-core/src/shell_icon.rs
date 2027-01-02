@@ -17,12 +17,22 @@ pub fn is_shell_thumbnail_ext(ext: &str) -> bool {
         // Videos
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "3gp"
             | "mts" | "m2ts" | "ogv" | "asf" | "vob"
-            // Extended & standard images (shell fallback)
+            // Extended images & 3D models not covered by the pure-Rust bounded decoder
             | "heic" | "heif" | "avif" | "tif" | "tiff" | "jfif" | "jxl" | "svg" | "psd"
-            | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2"
-            | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            | "ai" | "eps" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2"
+            | "stl" | "obj" | "glb" | "3mf"
             // Documents & audio album art
-            | "pdf" | "mp3" | "flac" | "m4a" | "ogg" | "wma"
+            | "pdf" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" | "odt" | "ods" | "odp"
+            | "rtf" | "mp3" | "flac" | "m4a" | "ogg" | "wma"
+    )
+}
+
+/// Returns `true` for file extensions that carry per-file embedded icons or shortcut targets
+/// on local disks (safe to probe via `IShellItemImageFactory::GetImage(SIIGBF_ICONONLY)`).
+pub fn is_per_file_icon_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe" | "ico" | "cur" | "ani" | "lnk" | "url" | "msi" | "msix" | "appx" | "cpl" | "scr"
     )
 }
 
@@ -108,6 +118,335 @@ fn unknown_file_icon_index() -> Option<i32> {
 }
 
 #[cfg(windows)]
+fn is_safe_local_icon_target(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        WIN32_FIND_DATAW,
+    };
+
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const CLOUD_MASK: u32 = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+    let ext_path = crate::ops::to_extended_path(path);
+    let wide: Vec<u16> = ext_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+        let h = FindFirstFileW(wide.as_ptr(), &mut data);
+        if h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            FindClose(h);
+            let attrs = data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 || (attrs & CLOUD_MASK) != 0 {
+                return false;
+            }
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return data.dwReserved0 == IO_REPARSE_TAG_APPEXECLINK;
+            }
+            return true;
+        }
+    }
+    std::fs::symlink_metadata(&ext_path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink()
+            && meta.is_file()
+            && (meta.file_attributes() & CLOUD_MASK) == 0
+    })
+}
+
+#[cfg(windows)]
+fn has_remote_pattern_ci(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase().replace('/', "\\");
+    if [
+        r"\\",
+        r"http:\\",
+        r"https:\\",
+        r"ftp:\\",
+        "file:",
+        "dav:",
+        "search-ms:",
+        "ms-msdt:",
+        "%logonserver%",
+        "%homeshare%",
+        "%userdnsdomain%",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        return true;
+    }
+    // Reject unknown env-var path prefixes (e.g. %EVIL%\...) while allowing built-in local roots.
+    let scrubbed = lower
+        .replace(r"%systemroot%\", "")
+        .replace(r"%windir%\", "")
+        .replace(r"%programfiles%\", "")
+        .replace(r"%programfiles(x86)%\", "");
+    if scrubbed.contains(r"%\") {
+        return true;
+    }
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_REMOTE: u32 = 4;
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u8 {
+        if (mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i) as char;
+        let root_w: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+        if unsafe { GetDriveTypeW(root_w.as_ptr()) } == DRIVE_REMOTE {
+            let pat = format!("{}:\\", (b'a' + i) as char);
+            if lower.contains(&pat) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn desktop_ini_has_safe_local_icon(dir: &Path) -> bool {
+    use std::fs::File;
+    use std::io::Read;
+
+    const MAX_INI_BYTES: u64 = 32 * 1024;
+    if crate::platform::is_network_drive_path(dir)
+        || crate::ops::ensure_no_symlink_components(dir).is_err()
+    {
+        return false;
+    }
+    let ini_path = crate::ops::to_extended_path(&dir.join("desktop.ini"));
+    let Ok(meta) = crate::preview::is_safe_local_regular_file(&ini_path) else {
+        return false;
+    };
+    if meta.len() == 0 || meta.len() > MAX_INI_BYTES {
+        return false;
+    }
+    let Ok(mut f) = File::open(&ini_path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(4096));
+    if f.by_ref()
+        .take(MAX_INI_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || (buf.len() as u64) > MAX_INI_BYTES
+    {
+        return false;
+    }
+    let Some(text) = crate::preview::decode_text_bytes(&buf, false) else {
+        return false;
+    };
+    if has_remote_pattern_ci(&text) {
+        return false;
+    }
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            return false;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            !val.is_empty() && matches!(key.as_str(), "iconresource" | "iconfile" | "clsid")
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn url_shortcut_has_safe_local_icon(path: &Path) -> bool {
+    use std::fs::File;
+    use std::io::Read;
+
+    const MAX_URL_BYTES: u64 = 32 * 1024;
+    if crate::platform::is_network_drive_path(path)
+        || path
+            .parent()
+            .is_some_and(|p| crate::ops::ensure_no_symlink_components(p).is_err())
+    {
+        return false;
+    }
+    let ext_path = crate::ops::to_extended_path(path);
+    let Ok(meta) = crate::preview::is_safe_local_regular_file(&ext_path) else {
+        return false;
+    };
+    if meta.len() == 0 || meta.len() > MAX_URL_BYTES {
+        return false;
+    }
+    let Ok(mut f) = File::open(&ext_path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(4096));
+    if f.by_ref()
+        .take(MAX_URL_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || (buf.len() as u64) > MAX_URL_BYTES
+    {
+        return false;
+    }
+    let Some(text) = crate::preview::decode_text_bytes(&buf, false) else {
+        return false;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("iconfile") {
+                let raw_val = v.trim().trim_matches('"');
+                if raw_val.is_empty() || has_remote_pattern_ci(raw_val) {
+                    return false;
+                }
+                let val_lower = raw_val.to_ascii_lowercase().replace('/', "\\");
+                let bytes = val_lower.as_bytes();
+                let starts_local_drive = bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\';
+                let starts_safe_env = val_lower.starts_with(r"%systemroot%\")
+                    || val_lower.starts_with(r"%windir%\")
+                    || val_lower.starts_with(r"%programfiles%\")
+                    || val_lower.starts_with(r"%programfiles(x86)%\");
+                if (starts_local_drive || starts_safe_env)
+                    && !crate::platform::is_network_drive_path(Path::new(raw_val))
+                {
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn load_shell_factory_icon(path: &Path, dim: u32) -> Option<ThumbnailData> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{SIZE, S_FALSE, S_OK};
+    use windows_sys::Win32::Graphics::Gdi::HBITMAP;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    };
+
+    const IID_ISHELLITEMIMAGEFACTORY: GUID =
+        GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ComObjGuard(*mut c_void);
+    impl Drop for ComObjGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const usize);
+                    if !vtbl.is_null() {
+                        let release_ptr = *vtbl.add(2);
+                        if release_ptr != 0 {
+                            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                                std::mem::transmute(release_ptr);
+                            release(self.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Intentionally do NOT hold SHELL_ICON_LOCK so factory extraction stays concurrent.
+    let hr = unsafe {
+        CoInitializeEx(
+            null_mut(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+
+    let normalized = crate::platform::normalize_shell_path(path);
+    let path_w: Vec<u16> = normalized
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut factory_ptr: *mut c_void = null_mut();
+    let create_hr = unsafe {
+        SHCreateItemFromParsingName(
+            path_w.as_ptr(),
+            null_mut(),
+            &IID_ISHELLITEMIMAGEFACTORY,
+            &mut factory_ptr,
+        )
+    };
+    if create_hr != S_OK || factory_ptr.is_null() {
+        return None;
+    }
+    let factory = ComObjGuard(factory_ptr);
+
+    let px = dim.clamp(16, 256) as i32;
+    let size = SIZE { cx: px, cy: px };
+    let flags: SIIGBF = SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK;
+
+    let mut hbm: HBITMAP = null_mut();
+    let get_hr = unsafe {
+        let vtbl = *(factory.0 as *const *const usize);
+        if vtbl.is_null() {
+            return None;
+        }
+        let get_image_ptr = *vtbl.add(3);
+        if get_image_ptr == 0 {
+            return None;
+        }
+        let get_image: unsafe extern "system" fn(*mut c_void, SIZE, SIIGBF, *mut HBITMAP) -> i32 =
+            std::mem::transmute(get_image_ptr);
+        get_image(factory.0, size, flags, &mut hbm)
+    };
+    if get_hr != S_OK || hbm.is_null() {
+        if !hbm.is_null() {
+            unsafe {
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(hbm);
+            }
+        }
+        return None;
+    }
+
+    let mut data = hbitmap_to_rgba(hbm, true)?;
+    let cap = dim.saturating_mul(2);
+    if cap > 0 && (data.width as u32 > cap || data.height as u32 > cap) {
+        let img = image::RgbaImage::from_raw(data.width as u32, data.height as u32, data.rgba)?;
+        let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(dim, dim);
+        let rgba = thumb.to_rgba8();
+        data = ThumbnailData {
+            width: rgba.width() as usize,
+            height: rgba.height() as usize,
+            rgba: rgba.into_raw(),
+        };
+    }
+    Some(data)
+}
+
+#[cfg(windows)]
 fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -138,9 +477,63 @@ fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
         }
     }
 
-    // Serialize Shell/COM icon extraction so parallel worker threads don't contend
-    // on the Windows shell image list cache.
-    let _shell_guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dim: u32 = if large { 128 } else { 32 };
+    let is_net = crate::platform::is_network_drive_path(path);
+    let ancestor_ok = path
+        .parent()
+        .is_none_or(|p| crate::ops::ensure_no_symlink_components(p).is_ok());
+
+    // Branch 1: Verified local folders with safe desktop.ini custom icon definitions.
+    if !is_net && ancestor_ok {
+        let ext_path = crate::ops::to_extended_path(path);
+        if let Ok(meta) = std::fs::symlink_metadata(&ext_path) {
+            if meta.is_dir() {
+                if !meta.file_type().is_symlink() && desktop_ini_has_safe_local_icon(path) {
+                    return load_shell_factory_icon(path, dim);
+                }
+                return None;
+            }
+        }
+    }
+
+    let ext_lower = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Branch 2: Render authentic embedded image for safe local `.ico` files.
+    if ext_lower == "ico"
+        && ancestor_ok
+        && !is_net
+        && crate::preview::is_safe_local_regular_file(&crate::ops::to_extended_path(path)).is_ok()
+    {
+        if let Some(thumb) = crate::preview::load_thumbnail(path, dim) {
+            return Some(thumb);
+        }
+    }
+
+    let is_per_file = is_per_file_icon_ext(&ext_lower);
+    let is_shortcut = crate::platform::is_shortcut_ext(&ext_lower);
+    let skip_live_probe = !is_per_file
+        || !ancestor_ok
+        || is_net
+        || !is_safe_local_icon_target(path)
+        || (is_shortcut
+            && !(ext_lower == "url" && url_shortcut_has_safe_local_icon(path))
+            && (crate::platform::has_internet_motw(path)
+                || crate::platform::shortcut_has_remote_reference(path)));
+
+    // Branch 3: Try IShellItemImageFactory(SIIGBF_ICONONLY) first for safe local per-file icons
+    // (gives authentic Windows 11 logos for notepad.exe, Store/UWP .lnk, .exe, .msi, .msix, etc.).
+    if !skip_live_probe {
+        if let Some(data) = load_shell_factory_icon(path, dim) {
+            return Some(data);
+        }
+    }
+
+    // Serialize Shell/COM image-list icon extraction so parallel worker threads don't contend
+    // on the Windows shell image list cache; drop guard before CPU image resizing.
+    let shell_guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let hr = unsafe {
         CoInitializeEx(
@@ -157,26 +550,39 @@ fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
             if hr != S_OK || ilist_ptr.is_null() {
                 return None;
             }
-            // IImageList inherits IUnknown (slots 0..=2), then:
-            // 3=Add, 4=ReplaceIcon, 5=SetOverlayImage, 6=Replace, 7=AddMasked,
-            // 8=Draw, 9=Remove, 10=GetIcon.
+            struct IListGuard(*mut c_void);
+            impl Drop for IListGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            let vtbl = *(self.0 as *const *const usize);
+                            if !vtbl.is_null() {
+                                let release_ptr = *vtbl.add(2);
+                                if release_ptr != 0 {
+                                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                                        std::mem::transmute(release_ptr);
+                                    release(self.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _guard = IListGuard(ilist_ptr);
+            // IImageList inherits IUnknown (slots 0..=2); slot 10 is GetIcon.
             let vtbl = *(ilist_ptr as *const *const usize);
             if vtbl.is_null() {
                 return None;
             }
-            let release_ptr = *vtbl.add(2);
             let get_icon_ptr = *vtbl.add(10);
-            if release_ptr == 0 || get_icon_ptr == 0 {
+            if get_icon_ptr == 0 {
                 return None;
             }
             let get_icon: unsafe extern "system" fn(*mut c_void, i32, u32, *mut HICON) -> i32 =
                 std::mem::transmute(get_icon_ptr);
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-                std::mem::transmute(release_ptr);
 
             let mut hicon: HICON = null_mut();
             let res = get_icon(ilist_ptr, icon_idx, ILD_TRANSPARENT, &mut hicon);
-            release(ilist_ptr);
 
             if res == S_OK && !hicon.is_null() {
                 Some(hicon)
@@ -186,66 +592,51 @@ fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
         }
     };
 
-    let fetch_from_imagelist = |icon_idx: i32| -> Option<ThumbnailData> {
+    let fetch_from_imagelist = |icon_idx: i32| -> Option<(ThumbnailData, bool)> {
         if !large {
             if let Some(hicon) = get_imagelist_icon(SHIL_LARGE as i32, icon_idx) {
                 if let Some(data) = hicon_to_rgba(hicon) {
-                    return Some(data);
+                    return Some((data, false));
                 }
             }
             return None;
         }
         if let Some(hicon) = get_imagelist_icon(SHIL_JUMBO as i32, icon_idx) {
-            if let Some(mut data) = hicon_to_rgba(hicon) {
+            if let Some(data) = hicon_to_rgba(hicon) {
                 if !is_small_in_jumbo_corner(&data) {
-                    if data.width > 128 || data.height > 128 {
-                        let img = image::RgbaImage::from_raw(
-                            data.width as u32,
-                            data.height as u32,
-                            data.rgba,
-                        )?;
-                        let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(128, 128);
-                        let rgba = thumb.to_rgba8();
-                        data = ThumbnailData {
-                            width: rgba.width() as usize,
-                            height: rgba.height() as usize,
-                            rgba: rgba.into_raw(),
-                        };
-                    }
-                    return Some(data);
+                    let needs_downscale = data.width > 128 || data.height > 128;
+                    return Some((data, needs_downscale));
                 }
             }
         }
         if let Some(hicon) = get_imagelist_icon(SHIL_EXTRALARGE as i32, icon_idx) {
             if let Some(data) = hicon_to_rgba(hicon) {
-                return Some(data);
+                return Some((data, false));
             }
         }
         if let Some(hicon) = get_imagelist_icon(SHIL_LARGE as i32, icon_idx) {
             if let Some(data) = hicon_to_rgba(hicon) {
-                return Some(data);
+                return Some((data, false));
             }
         }
         None
     };
 
-    // Never probe non-allowlisted extensions, remote UNC paths, or risky shortcuts live —
-    // doing so can trigger outbound SMB requests and leak NTLM hashes without user interaction.
-    let ext_lower = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let is_per_file_icon_ext = matches!(
-        ext_lower.as_str(),
-        "exe" | "ico" | "cur" | "ani" | "lnk" | "url"
-    );
-    let is_shortcut = matches!(ext_lower.as_str(), "lnk" | "url");
-    let skip_live_probe = !is_per_file_icon_ext
-        || crate::platform::is_unc_path(path)
-        || (is_shortcut
-            && (crate::platform::has_internet_motw(path)
-                || crate::platform::is_removable_or_network_path(path)
-                || crate::platform::shortcut_has_remote_reference(path)));
+    let finalize_resize = |data: ThumbnailData, needs_resize: bool| -> Option<ThumbnailData> {
+        if !needs_resize {
+            return Some(data);
+        }
+        let img = image::RgbaImage::from_raw(data.width as u32, data.height as u32, data.rgba)?;
+        let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(128, 128);
+        let rgba = thumb.to_rgba8();
+        Some(ThumbnailData {
+            width: rgba.width() as usize,
+            height: rgba.height() as usize,
+            rgba: rgba.into_raw(),
+        })
+    };
+
+    // Branch 4: Extension-associated icon lookup without touching the file content on disk.
     if skip_live_probe {
         let fake_name = if ext_lower.is_empty() {
             String::from("file")
@@ -271,10 +662,50 @@ fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
         if unknown_file_icon_index() == Some(icon_idx) {
             return None;
         }
-        if let Some(data) = fetch_from_imagelist(icon_idx) {
-            return Some(data);
+        if large {
+            let mut jumbo_ok = false;
+            if let Some(hicon) = get_imagelist_icon(SHIL_JUMBO as i32, icon_idx) {
+                if let Some(data) = hicon_to_rgba(hicon) {
+                    if !is_small_in_jumbo_corner(&data) {
+                        let needs_downscale = data.width > 128 || data.height > 128;
+                        drop(shell_guard);
+                        return finalize_resize(data, needs_downscale);
+                    }
+                    jumbo_ok = true;
+                }
+            }
+            // If jumbo had only a tiny top-left icon (e.g. .js/.msi), try IShellItemImageFactory on
+            // safe local non-shortcut files before falling back to SHIL_EXTRALARGE (48x48).
+            if jumbo_ok
+                && !is_net
+                && ancestor_ok
+                && !is_shortcut
+                && crate::preview::is_safe_local_regular_file(&crate::ops::to_extended_path(path))
+                    .is_ok()
+            {
+                drop(shell_guard);
+                if let Some(data) = load_shell_factory_icon(path, 128) {
+                    return Some(data);
+                }
+                let _guard2 = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hicon) = get_imagelist_icon(SHIL_EXTRALARGE as i32, icon_idx) {
+                    if let Some(data) = hicon_to_rgba(hicon) {
+                        return Some(data);
+                    }
+                }
+                if let Some(hicon) = get_imagelist_icon(SHIL_LARGE as i32, icon_idx) {
+                    if let Some(data) = hicon_to_rgba(hicon) {
+                        return Some(data);
+                    }
+                }
+                return None;
+            }
         }
-        unsafe {
+        if let Some((data, needs_resize)) = fetch_from_imagelist(icon_idx) {
+            drop(shell_guard);
+            return finalize_resize(data, needs_resize);
+        }
+        let icon_res = unsafe {
             let mut shfi: SHFILEINFOW = std::mem::zeroed();
             let res = SHGetFileInfoW(
                 fake_w.as_ptr(),
@@ -283,12 +714,14 @@ fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
                 size_of::<SHFILEINFOW>() as u32,
                 SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_LARGEICON,
             );
-            return if res != 0 && !shfi.hIcon.is_null() {
+            if res != 0 && !shfi.hIcon.is_null() {
                 hicon_to_rgba(shfi.hIcon)
             } else {
                 None
-            };
-        }
+            }
+        };
+        drop(shell_guard);
+        return icon_res;
     }
 
     let normalized = crate::platform::normalize_shell_path(path);
@@ -330,9 +763,13 @@ fn load_shell_icon_inner(path: &Path, large: bool) -> Option<ThumbnailData> {
         }
         shfi.iIcon
     };
+    if unknown_file_icon_index() == Some(icon_idx) {
+        return None;
+    }
 
-    if let Some(data) = fetch_from_imagelist(icon_idx) {
-        return Some(data);
+    if let Some((data, needs_resize)) = fetch_from_imagelist(icon_idx) {
+        drop(shell_guard);
+        return finalize_resize(data, needs_resize);
     }
 
     let _ = null::<u16>();
@@ -411,7 +848,10 @@ fn load_shell_thumbnail_inner(path: &Path, max_dim: u32) -> Option<ThumbnailData
     if crate::platform::is_unc_path(path) || crate::platform::is_network_drive_path(path) {
         return None;
     }
-    if crate::preview::is_safe_local_regular_file(path).is_err() {
+    if let Some(parent) = path.parent() {
+        crate::ops::ensure_no_symlink_components(parent).ok()?;
+    }
+    if crate::preview::is_safe_local_regular_file(&crate::ops::to_extended_path(path)).is_err() {
         return None;
     }
 
@@ -466,6 +906,11 @@ fn load_shell_thumbnail_inner(path: &Path, max_dim: u32) -> Option<ThumbnailData
         get_image(factory.0, size, flags, &mut hbm)
     };
     if get_hr != S_OK || hbm.is_null() {
+        if !hbm.is_null() {
+            unsafe {
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(hbm);
+            }
+        }
         return None;
     }
 
@@ -674,41 +1119,93 @@ fn hicon_to_rgba(
     let _color = BitmapGuard(ii.hbmColor);
     let _mask = BitmapGuard(ii.hbmMask);
 
-    if ii.hbmColor.is_null() {
-        return None;
-    }
-
     let hdc = unsafe { GetDC(null_mut()) };
     if hdc.is_null() {
         return None;
     }
     let _dc = DcGuard(hdc);
 
+    // Handle monochrome icons (hbmColor == NULL; hbmMask is double-height AND + XOR).
+    if ii.hbmColor.is_null() {
+        if ii.hbmMask.is_null() {
+            return None;
+        }
+        let (mw, mh, mask_raw, _, _) = read_hbitmap_rgba_raw(hdc, ii.hbmMask, 1024)?;
+        let out_h = mh / 2;
+        if mw == 0 || out_h == 0 {
+            return None;
+        }
+        let half = mw.checked_mul(out_h)?.checked_mul(4)?;
+        let and_plane = mask_raw.get(..half)?;
+        let xor_plane = mask_raw.get(half..half.checked_mul(2)?)?;
+        let mut rgba = vec![0u8; half];
+        for ((dst, a_px), x_px) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(and_plane.as_chunks::<4>().0.iter())
+            .zip(xor_plane.as_chunks::<4>().0.iter())
+        {
+            let and_white = a_px[2] > 127;
+            let xor_white = x_px[2] > 127;
+            match (and_white, xor_white) {
+                (true, false) => *dst = [0, 0, 0, 0],
+                (false, false) => *dst = [0, 0, 0, 255],
+                (false, true) => *dst = [255, 255, 255, 255],
+                (true, true) => *dst = [128, 128, 128, 255],
+            }
+        }
+        return Some(ThumbnailData {
+            width: mw,
+            height: out_h,
+            rgba,
+        });
+    }
+
     let (width, height, mut pixels, any_alpha, mut bmi) =
         read_hbitmap_rgba_raw(hdc, ii.hbmColor, 1024)?;
 
     // Legacy 24-bit icons leave alpha all zeros; reconstruct alpha from the AND mask bitmap.
-    if !any_alpha && !ii.hbmMask.is_null() {
-        let mut mask_pixels = vec![0u8; pixels.len()];
-        let mask_rows = unsafe {
-            GetDIBits(
-                hdc,
-                ii.hbmMask,
-                0,
-                height as u32,
-                mask_pixels.as_mut_ptr() as *mut c_void,
-                &mut bmi,
-                DIB_RGB_COLORS,
-            )
-        };
-        if mask_rows != 0 {
-            for (dst, m) in pixels
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(mask_pixels.as_chunks::<4>().0.iter())
-            {
-                dst[3] = if m[2] == 0 { 255 } else { 0 };
+    if !any_alpha {
+        if !ii.hbmMask.is_null() {
+            let mut mbm: windows_sys::Win32::Graphics::Gdi::BITMAP = unsafe { std::mem::zeroed() };
+            let mask_dims_ok = unsafe {
+                windows_sys::Win32::Graphics::Gdi::GetObjectW(
+                    ii.hbmMask,
+                    std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::BITMAP>() as i32,
+                    &mut mbm as *mut _ as *mut c_void,
+                ) != 0
+            } && mbm.bmWidth as usize == width
+                && mbm.bmHeight.unsigned_abs() as usize == height;
+            let mut mask_pixels = vec![0u8; pixels.len()];
+            let mask_rows = if mask_dims_ok {
+                unsafe {
+                    GetDIBits(
+                        hdc,
+                        ii.hbmMask,
+                        0,
+                        height as u32,
+                        mask_pixels.as_mut_ptr() as *mut c_void,
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    )
+                }
+            } else {
+                0
+            };
+            if mask_rows != 0 {
+                for (dst, m) in pixels
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask_pixels.as_chunks::<4>().0.iter())
+                {
+                    dst[3] = if m[2] == 0 { 255 } else { 0 };
+                }
+            } else {
+                for chunk in pixels.as_chunks_mut::<4>().0 {
+                    chunk[3] = 255;
+                }
             }
         } else {
             for chunk in pixels.as_chunks_mut::<4>().0 {
@@ -794,7 +1291,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn load_shell_thumbnail_extracts_local_png_and_rejects_unc_and_unknown_ext() {
+    fn load_shell_thumbnail_rejects_unc_and_fast_image_and_unknown_ext() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now()
@@ -814,10 +1311,10 @@ mod tests {
         let lnk = root.join("fake.lnk");
         std::fs::write(&lnk, b"not a real lnk").unwrap();
 
-        let thumb = load_shell_thumbnail(&png, 128).expect("local PNG shell thumbnail should load");
-        assert!(thumb.width > 0 && thumb.height > 0);
-        assert!(thumb.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
-
+        assert!(
+            load_shell_thumbnail(&png, 128).is_none(),
+            "fast image formats must stay on the bounded pure-Rust decoder"
+        );
         assert!(load_shell_thumbnail(Path::new(r"\\evil-server\share\a.mp4"), 128).is_none());
         assert!(load_shell_thumbnail(&txt, 128).is_none());
         assert!(load_shell_thumbnail(&lnk, 128).is_none());
@@ -831,5 +1328,92 @@ mod tests {
         assert!(!is_thumbnail_ext("ts"));
         assert!(is_shell_thumbnail_ext("mp4"));
         assert!(is_shell_thumbnail_ext("mkv"));
+    }
+
+    #[test]
+    fn per_file_icon_ext_matches_expected_set() {
+        for ext in [
+            "exe", "msi", "msix", "appx", "ico", "lnk", "url", "cpl", "scr",
+        ] {
+            assert!(is_per_file_icon_ext(ext), "expected {ext}");
+        }
+        for ext in ["txt", "pdf", "docx", "png", "rs"] {
+            assert!(!is_per_file_icon_ext(ext), "unexpected {ext}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_shell_icon_renders_real_ico_and_gates_desktop_ini_and_url() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let ico_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("rdir-app")
+            .join("rdir.ico");
+        let ico_small = load_shell_icon(&ico_path, false).expect("small ico should load");
+        let ico_large = load_shell_icon(&ico_path, true).expect("large ico should load");
+        assert!(ico_small.width > 0 && ico_small.height > 0);
+        assert!(ico_large.width > 0 && ico_large.height > 0);
+        let generic_png = load_shell_icon(Path::new(r"C:\nonexistent\sample.png"), true);
+        if let Some(png_icon) = generic_png {
+            assert_ne!(ico_large.rgba, png_icon.rgba);
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rdir_icon_gate_{nanos}"));
+        let good_dir = root.join("good_folder");
+        let bad_unc_dir = root.join("bad_unc_folder");
+        let bad_http_dir = root.join("bad_http_folder");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::create_dir_all(&bad_unc_dir).unwrap();
+        std::fs::create_dir_all(&bad_http_dir).unwrap();
+
+        std::fs::write(
+            good_dir.join("desktop.ini"),
+            "[.ShellClassInfo]\r\nIconResource=%SystemRoot%\\system32\\imageres.dll,-183\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bad_unc_dir.join("desktop.ini"),
+            "[.ShellClassInfo]\r\nIconFile=\\\\evil\\share\\a.ico\r\nIconIndex=0\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bad_http_dir.join("desktop.ini"),
+            "[.ShellClassInfo]\r\nIconResource=https://evil/a.ico,0\r\n",
+        )
+        .unwrap();
+        assert!(desktop_ini_has_safe_local_icon(&good_dir));
+        assert!(!desktop_ini_has_safe_local_icon(&bad_unc_dir));
+        assert!(!desktop_ini_has_safe_local_icon(&bad_http_dir));
+
+        let good_url = root.join("good.url");
+        let bad_unc_url = root.join("bad_unc.url");
+        let bad_http_url = root.join("bad_http.url");
+        std::fs::write(
+            &good_url,
+            "[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=C:\\Windows\\notepad.exe\r\nIconIndex=0\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bad_unc_url,
+            "[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=\\\\evil\\share\\a.ico\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bad_http_url,
+            "[InternetShortcut]\r\nURL=https://example.com\r\nIconFile=https://evil/a.ico\r\n",
+        )
+        .unwrap();
+        assert!(url_shortcut_has_safe_local_icon(&good_url));
+        assert!(!url_shortcut_has_safe_local_icon(&bad_unc_url));
+        assert!(!url_shortcut_has_safe_local_icon(&bad_http_url));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

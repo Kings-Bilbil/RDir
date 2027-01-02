@@ -5,7 +5,7 @@ use rdir_core::{FileEntry, SortKey, SortOrder, ViewMode};
 use crate::d2d::D2dRenderer;
 use crate::geom::{Color, Pt, Rect, TextAlign, TextStyle};
 use crate::icons::{paint_ui_icon, UiIcon};
-use crate::state::PaneId;
+use crate::state::{PaneId, TabLocation};
 use crate::theme::Palette;
 
 #[derive(Debug, Clone)]
@@ -38,6 +38,7 @@ pub enum MenuAction {
     ToggleTheme,
     OpenAbout,
     // Entry / background context menu
+    NavigateTo(TabLocation),
     OpenEntry(PaneId, FileEntry),
     OpenInNewTab(PaneId, PathBuf),
     CalcFolderSize(PaneId, PathBuf),

@@ -29,18 +29,32 @@ pub fn render_title_tab_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect
     let tabs_max_x = (rect.r - caption_w - 8.0).max(rect.l + 120.0);
 
     let tab_count = app.pane(active_pane).tabs.len();
-    let active_idx = app.pane(active_pane).active_tab;
+    let active_idx = app
+        .pane(active_pane)
+        .active_tab
+        .min(tab_count.saturating_sub(1));
     let mut x = rect.l + 8.0;
-    let avail_for_tabs = (tabs_max_x - x - 34.0).max(96.0);
-    let tab_w = (avail_for_tabs / tab_count.max(1) as f32).clamp(56.0, 224.0);
+    let avail_for_tabs = (tabs_max_x - x - 34.0 - 48.0).max(80.0);
+    let max_visible_tabs = ((avail_for_tabs / 56.0).floor() as usize).max(1);
+    let win_start = if tab_count > max_visible_tabs {
+        active_idx
+            .saturating_sub(max_visible_tabs / 2)
+            .min(tab_count - max_visible_tabs)
+    } else {
+        0
+    };
+    let win_end = (win_start + max_visible_tabs).min(tab_count);
+    let shown_count = (win_end - win_start).max(1);
+    let tab_w = (avail_for_tabs / shown_count as f32).clamp(56.0, 224.0);
     let tab_h = 32.0;
     let tab_top = rect.b - tab_h;
 
     app.layout.tab_bar_left = rect.l + 8.0;
+    app.layout.tab_bar_start = win_start;
     app.layout.tab_width = tab_w;
-    app.layout.tab_count = tab_count;
+    app.layout.tab_count = shown_count;
 
-    for idx in 0..tab_count {
+    for idx in win_start..win_end {
         if x + 28.0 > tabs_max_x {
             break;
         }
@@ -50,7 +64,7 @@ pub fn render_title_tab_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect
         let clipped_w = tab_w.min((tabs_max_x - x).max(28.0));
         let tab_rect = Rect::from_min_size(x, tab_top, clipped_w, tab_h);
         let tab_hovered = app.is_hovered(tab_rect);
-        let show_close = tab_count > 1 && (is_active || tab_hovered);
+        let show_close = tab_count > 1 && clipped_w >= 48.0 && (is_active || tab_hovered);
         let close_rect =
             Rect::from_center_size(Pt::new(tab_rect.r - 16.0, tab_rect.center().y), 20.0, 20.0);
 
@@ -76,7 +90,7 @@ pub fn render_title_tab_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect
             );
         } else if tab_hovered {
             d2d.fill_rounded_rect(tab_rect.shrink2(2.0, 3.0), 6.0, p.bg_tab_hover);
-        } else if idx + 1 != active_idx && idx + 1 < tab_count {
+        } else if idx + 1 != active_idx && idx + 1 < win_end {
             d2d.line(
                 Pt::new(tab_rect.r, tab_rect.center().y - 7.0),
                 Pt::new(tab_rect.r, tab_rect.center().y + 7.0),
@@ -364,15 +378,55 @@ pub fn render_nav_address_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Re
                     total_w += chev_w + w;
                     seg_widths.push((display, w));
                 }
-                if total_w > bc_clip.width() {
-                    bx = bc_clip.r - total_w;
+                let overflow = total_w > bc_clip.width() && segments.len() > 1;
+                let mut draw_clip = bc_clip;
+                if overflow {
+                    let ov_r = Rect::from_min_size(
+                        bc_clip.l,
+                        bc_clip.t + 1.0,
+                        20.0,
+                        bc_clip.height() - 2.0,
+                    );
+                    let ov_hov = app.is_hovered(ov_r);
+                    if ov_hov {
+                        d2d.fill_rounded_rect(ov_r, 3.0, p.bg_address_hover);
+                        d2d.stroke_rounded_rect(ov_r, 3.0, p.border, 1.0);
+                    }
+                    d2d.draw_text(
+                        ov_r,
+                        "«",
+                        TextStyle::Body,
+                        TextAlign::Center,
+                        if ov_hov {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        },
+                    );
+                    let mut ov_items = vec![(String::from("This PC"), TabLocation::ThisPc)];
+                    for (lbl, pth) in segments.iter().take(segments.len().saturating_sub(1)) {
+                        ov_items.push((
+                            rdir_core::sanitize_display_name(lbl),
+                            TabLocation::Dir(pth.clone()),
+                        ));
+                    }
+                    app.push_hit(
+                        ov_r,
+                        HitTarget::BreadcrumbOverflow(Pt::new(ov_r.l, ov_r.b + 2.0), ov_items),
+                        Some("Show parent folders"),
+                    );
+                    draw_clip =
+                        Rect::from_min_max(bc_clip.l + 22.0, bc_clip.t, bc_clip.r, bc_clip.b);
+                    bx = draw_clip.r - total_w;
                 }
+
+                d2d.push_clip(draw_clip);
 
                 // "This PC" pill
                 let pc_rect =
-                    Rect::from_min_size(bx, bc_clip.t + 1.0, pc_w, bc_clip.height() - 2.0);
-                if pc_rect.r > bc_clip.l {
-                    let hov = app.is_hovered(pc_rect.intersect(bc_clip));
+                    Rect::from_min_size(bx, draw_clip.t + 1.0, pc_w, draw_clip.height() - 2.0);
+                if pc_rect.r > draw_clip.l {
+                    let hov = app.is_hovered(pc_rect.intersect(draw_clip));
                     if hov {
                         d2d.fill_rounded_rect(pc_rect, 3.0, p.bg_address_hover);
                         d2d.stroke_rounded_rect(pc_rect, 3.0, p.border, 1.0);
@@ -389,7 +443,7 @@ pub fn render_nav_address_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Re
                         },
                     );
                     app.push_hit(
-                        pc_rect.intersect(bc_clip),
+                        pc_rect.intersect(draw_clip),
                         HitTarget::Breadcrumb(TabLocation::ThisPc),
                         None,
                     );
@@ -400,17 +454,25 @@ pub fn render_nav_address_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Re
                     seg_widths.into_iter().zip(segments.iter()).enumerate()
                 {
                     let ch_rect = Rect::from_min_size(bx, cy - 5.5, chev_w, 11.0);
-                    if ch_rect.r > bc_clip.l && ch_rect.l < bc_clip.r {
+                    if ch_rect.r > draw_clip.l && ch_rect.l < draw_clip.r {
                         paint_ui_icon(d2d, ch_rect.shrink(1.5), UiIcon::ChevronRight, p.text_muted);
                     }
                     bx += chev_w;
 
                     let is_last = idx + 1 == segments.len();
-                    let sr = Rect::from_min_size(bx, bc_clip.t + 1.0, sw, bc_clip.height() - 2.0);
-                    if sr.r > bc_clip.l && sr.l < bc_clip.r {
-                        let inter = sr.intersect(bc_clip);
+                    let sr =
+                        Rect::from_min_size(bx, draw_clip.t + 1.0, sw, draw_clip.height() - 2.0);
+                    if sr.r > draw_clip.l && sr.l < draw_clip.r {
+                        let inter = sr.intersect(draw_clip);
                         let hov = app.is_hovered(inter);
-                        if hov {
+                        let drop_hi =
+                            matches!(app.active_drag, crate::app::ActiveDrag::ItemDrag(_))
+                                && !is_last
+                                && hov;
+                        if drop_hi {
+                            d2d.fill_rounded_rect(sr, 3.0, p.bg_row_selected);
+                            d2d.stroke_rounded_rect(sr, 3.0, p.accent, 1.0);
+                        } else if hov {
                             d2d.fill_rounded_rect(sr, 3.0, p.bg_address_hover);
                             d2d.stroke_rounded_rect(sr, 3.0, p.border, 1.0);
                         }
@@ -433,6 +495,7 @@ pub fn render_nav_address_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Re
                     }
                     bx += sw;
                 }
+                d2d.pop_clip();
             }
         }
         d2d.pop_clip();
@@ -491,7 +554,10 @@ pub fn render_nav_address_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Re
     }
     let placeholder = format!(
         "Search {}",
-        truncate_str(&app.pane(active_pane).tab().title(), 18)
+        truncate_str(
+            &rdir_core::sanitize_display_name(&app.pane(active_pane).tab().title()),
+            18
+        )
     );
     paint_text_input(
         d2d,
@@ -514,7 +580,11 @@ pub fn render_nav_address_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Re
             d2d.fill_rounded_rect(cr, 3.0, p.bg_address_hover);
         }
         paint_ui_icon(d2d, cr.shrink(4.0), UiIcon::Close, p.text_muted);
-        app.push_hit(cr, HitTarget::SearchClear, Some("Clear search (Esc)"));
+        app.push_hit(
+            cr,
+            HitTarget::SearchClear(active_pane),
+            Some("Clear search (Esc)"),
+        );
     }
 
     let mhov = app.is_hovered(mag_r);
@@ -539,13 +609,9 @@ pub fn render_command_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, 
     );
 
     let active_pane = app.active_pane;
-    let in_dir = app.pane(active_pane).tab().current_dir().is_some();
-    let has_sel = in_dir
-        && app
-            .pane(active_pane)
-            .tab()
-            .primary_selected_entry()
-            .is_some();
+    let tab = app.pane(active_pane).tab();
+    let in_dir = tab.current_dir().is_some();
+    let has_sel = tab.primary_selected_entry().is_some();
     let has_clip = in_dir && app.can_paste();
     let cy = rect.center().y;
     let mut x = rect.l + 10.0;
@@ -732,7 +798,15 @@ pub fn render_status_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p
         }
     } else {
         match &tab.location {
-            TabLocation::Home => format!("{} items", app.quick_access.len() + app.drives.len()),
+            TabLocation::Home => format!(
+                "{} items",
+                app.quick_access
+                    .iter()
+                    .filter(|q| q.label != "Home")
+                    .count()
+                    + app.config.bookmarks.len()
+                    + app.drives.len()
+            ),
             TabLocation::ThisPc => format!("{} items", app.drives.len()),
             TabLocation::Dir(_) => format!("{} items", tab.visible.len()),
         }
@@ -811,7 +885,7 @@ pub fn render_status_bar(app: &mut RDirApp, d2d: &mut D2dRenderer, rect: Rect, p
         draw_seg(
             d2d,
             &mut x,
-            &msg,
+            &rdir_core::sanitize_display_name(&msg),
             TextStyle::Small,
             if is_err { p.danger } else { p.accent },
         );
@@ -976,7 +1050,39 @@ pub fn is_drive_root(path: &Path) -> bool {
 
 pub fn build_breadcrumbs(path: &Path, drives: &[rdir_core::DriveInfo]) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    let raw = path.to_string_lossy();
+    let raw_full = path.to_string_lossy();
+    let is_unc_verbatim = raw_full.len() >= 8 && raw_full[..8].eq_ignore_ascii_case(r"\\?\UNC\");
+    let raw: &str = if !is_unc_verbatim {
+        raw_full.strip_prefix(r"\\?\").unwrap_or(&raw_full)
+    } else {
+        &raw_full
+    };
+    if is_unc_verbatim || raw.starts_with(r"\\") || raw.starts_with("//") {
+        let rest = if is_unc_verbatim {
+            &raw[8..]
+        } else {
+            &raw[2..]
+        };
+        let parts: Vec<&str> = rest.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return out;
+        }
+        let mut acc = if parts.len() >= 2 {
+            let root = format!(r"\\{}\{}", parts[0], parts[1]);
+            out.push((root.clone(), PathBuf::from(&root)));
+            PathBuf::from(root)
+        } else {
+            let root = format!(r"\\{}", parts[0]);
+            out.push((root.clone(), PathBuf::from(&root)));
+            PathBuf::from(root)
+        };
+        for part in parts.iter().skip(2) {
+            acc.push(part);
+            out.push(((*part).to_string(), acc.clone()));
+        }
+        return out;
+    }
+
     let parts: Vec<&str> = raw.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return out;
@@ -1286,13 +1392,25 @@ mod tests {
             fs_name: String::from("NTFS"),
             kind: rdir_core::DriveKind::Fixed,
         }];
-        let crumbs = build_breadcrumbs(Path::new(r"E:\Nabil\Project"), &drives);
+        let crumbs = build_breadcrumbs(Path::new(r"E:\Demo\Project"), &drives);
         assert_eq!(crumbs.len(), 3);
         assert_eq!(crumbs[0].0, "Data (E:)");
         assert_eq!(crumbs[0].1, PathBuf::from(r"E:\"));
-        assert_eq!(crumbs[1].0, "Nabil");
-        assert_eq!(crumbs[1].1, PathBuf::from(r"E:\Nabil"));
+        assert_eq!(crumbs[1].0, "Demo");
+        assert_eq!(crumbs[1].1, PathBuf::from(r"E:\Demo"));
         assert_eq!(crumbs[2].0, "Project");
-        assert_eq!(crumbs[2].1, PathBuf::from(r"E:\Nabil\Project"));
+        assert_eq!(crumbs[2].1, PathBuf::from(r"E:\Demo\Project"));
+    }
+
+    #[test]
+    fn breadcrumbs_preserve_unc_prefix() {
+        let crumbs = build_breadcrumbs(Path::new(r"\\fileserver\shared\docs\2026"), &[]);
+        assert_eq!(crumbs.len(), 3);
+        assert_eq!(crumbs[0].0, r"\\fileserver\shared");
+        assert_eq!(crumbs[0].1, PathBuf::from(r"\\fileserver\shared"));
+        assert_eq!(crumbs[1].0, "docs");
+        assert_eq!(crumbs[1].1, PathBuf::from(r"\\fileserver\shared\docs"));
+        assert_eq!(crumbs[2].0, "2026");
+        assert_eq!(crumbs[2].1, PathBuf::from(r"\\fileserver\shared\docs\2026"));
     }
 }

@@ -491,8 +491,8 @@ pub fn paint_drive_icon(d2d: &D2dRenderer, rect: Rect, is_system_drive: bool, _p
 
     if is_system_drive {
         let bs = (s * 0.34).clamp(6.0, 14.0);
-        let bl = body.l - bs * 0.08;
-        let bt = body.t - bs * 0.42;
+        let bl = (body.l - bs * 0.08).max(rect.l);
+        let bt = (body.t - bs * 0.42).max(rect.t);
         let q = (bs - 1.5) * 0.5;
         let wb = Color::rgb(0, 158, 240);
         d2d.fill_rect(Rect::from_min_size(bl, bt, q, q), wb);

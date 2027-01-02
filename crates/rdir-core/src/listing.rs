@@ -34,14 +34,15 @@ pub fn list_directory(
     sort_key: SortKey,
     sort_order: SortOrder,
 ) -> io::Result<Vec<FileEntry>> {
-    let rd = fs::read_dir(dir)?;
+    let rd = fs::read_dir(crate::ops::to_extended_path(dir))?;
     let mut entries = Vec::with_capacity(64);
 
     for item in rd {
         let Ok(raw) = item else {
             continue;
         };
-        let path = raw.path();
+        // Preserve caller's clean `dir` prefix so `\\?\` never leaks into UI/breadcrumbs/clipboard.
+        let path = dir.join(raw.file_name());
         let name = raw.file_name().to_string_lossy().into_owned();
 
         let file_type = raw.file_type().ok();
@@ -85,7 +86,7 @@ pub fn list_directory(
         };
 
         let category = classify_extension(kind, &ext);
-        let name_lower = name.to_ascii_lowercase();
+        let name_lower = name.to_lowercase();
 
         entries.push(FileEntry {
             name,
@@ -110,7 +111,7 @@ pub fn list_directory(
 /// Capped at 500 directories so expanding huge folders never stalls.
 pub fn list_subdirectories(dir: &Path, show_hidden: bool) -> io::Result<Vec<(String, PathBuf)>> {
     const MAX_SUBDIRS: usize = 500;
-    let rd = fs::read_dir(dir)?;
+    let rd = fs::read_dir(crate::ops::to_extended_path(dir))?;
     let mut dirs = Vec::new();
 
     for item in rd {
@@ -128,13 +129,13 @@ pub fn list_subdirectories(dir: &Path, show_hidden: bool) -> io::Result<Vec<(Str
         if is_hidden_entry(&name, meta.as_ref()) && !show_hidden {
             continue;
         }
-        dirs.push((name, raw.path()));
+        dirs.push((name, dir.join(raw.file_name())));
         if dirs.len() >= MAX_SUBDIRS {
             break;
         }
     }
 
-    dirs.sort_unstable_by_key(|a| a.0.to_ascii_lowercase());
+    dirs.sort_unstable_by_key(|a| a.0.to_lowercase());
     Ok(dirs)
 }
 

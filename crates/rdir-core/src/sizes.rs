@@ -6,6 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Skips symlinks/reparse points to avoid infinite loops on Windows junctions
 /// and checks the cancellation token continuously.
 pub fn calculate_dir_size(root: &Path, cancel: &AtomicBool) -> Option<u64> {
+    let Ok(root_meta) = fs::symlink_metadata(crate::ops::to_extended_path(root)) else {
+        return Some(0);
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Some(0);
+    }
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
 
@@ -13,7 +19,7 @@ pub fn calculate_dir_size(root: &Path, cancel: &AtomicBool) -> Option<u64> {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(rd) = fs::read_dir(crate::ops::to_extended_path(&dir)) else {
             continue;
         };
         for item in rd {
@@ -23,7 +29,7 @@ pub fn calculate_dir_size(root: &Path, cancel: &AtomicBool) -> Option<u64> {
             let Ok(entry) = item else {
                 continue;
             };
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            let Ok(meta) = fs::symlink_metadata(crate::ops::to_extended_path(&entry.path())) else {
                 continue;
             };
             if meta.file_type().is_symlink() {

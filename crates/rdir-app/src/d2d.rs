@@ -12,10 +12,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
     ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFontCollection, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -23,7 +23,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -57,7 +58,8 @@ pub struct D2dRenderer {
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     formats: HashMap<(TextStyle, TextAlign), IDWriteTextFormat>,
-    wrapped_formats: HashMap<TextStyle, IDWriteTextFormat>,
+    input_formats: HashMap<TextStyle, IDWriteTextFormat>,
+    wrapped_formats: HashMap<(TextStyle, TextAlign), IDWriteTextFormat>,
     mem_dc: HDC,
     dib: HBITMAP,
     old_bmp: HGDIOBJ,
@@ -102,6 +104,7 @@ impl D2dRenderer {
         let locale = w!("");
 
         let mut formats = HashMap::new();
+        let mut input_formats = HashMap::new();
         let mut wrapped_formats = HashMap::new();
         let styles = [
             TextStyle::Body,
@@ -157,7 +160,31 @@ impl D2dRenderer {
                 formats.insert((style, align), fmt);
             }
 
-            let wfmt = unsafe {
+            for align in aligns {
+                let wfmt = unsafe {
+                    dwrite.CreateTextFormat(
+                        family,
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        locale,
+                    )?
+                };
+                unsafe {
+                    let _ = wfmt.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+                    let _ = wfmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    let _ = wfmt.SetTextAlignment(match align {
+                        TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                        TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                        TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    });
+                }
+                wrapped_formats.insert((style, align), wfmt);
+            }
+
+            let ifmt = unsafe {
                 dwrite.CreateTextFormat(
                     family,
                     None,
@@ -169,11 +196,11 @@ impl D2dRenderer {
                 )?
             };
             unsafe {
-                let _ = wfmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                let _ = wfmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                let _ = wfmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = ifmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = ifmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = ifmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             }
-            wrapped_formats.insert(style, wfmt);
+            input_formats.insert(style, ifmt);
         }
 
         Ok(Self {
@@ -182,6 +209,7 @@ impl D2dRenderer {
             target,
             brush,
             formats,
+            input_formats,
             wrapped_formats,
             mem_dc: HDC::default(),
             dib: HBITMAP::default(),
@@ -284,9 +312,49 @@ impl D2dRenderer {
         true
     }
 
-    pub fn end_frame_and_blit(&mut self, paint_hdc: HDC) {
+    pub fn recreate_target(&mut self) -> bool {
+        self.drop_backbuffer();
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: self.dpi.max(96.0),
+            dpiY: self.dpi.max(96.0),
+            usage: Default::default(),
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let Ok(target) = (unsafe { self.factory.CreateDCRenderTarget(&props) }) else {
+            return false;
+        };
+        let Ok(brush) = (unsafe {
+            target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )
+        }) else {
+            return false;
+        };
+        self.target = target;
+        self.brush = brush;
+        true
+    }
+
+    pub fn end_frame_and_blit(&mut self, paint_hdc: HDC) -> bool {
+        const D2DERR_RECREATE_TARGET: windows::core::HRESULT =
+            windows::core::HRESULT(0x8899000Cu32 as i32);
         unsafe {
-            let _ = self.target.EndDraw(None, None);
+            if let Err(e) = self.target.EndDraw(None, None) {
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    return true;
+                }
+            }
             if !self.mem_dc.is_invalid() && self.px_w > 0 && self.px_h > 0 {
                 let _ = BitBlt(
                     paint_hdc,
@@ -301,6 +369,7 @@ impl D2dRenderer {
                 );
             }
         }
+        false
     }
 
     pub fn upload_rgba_bitmap(
@@ -634,7 +703,7 @@ impl D2dRenderer {
                 fmt,
                 &rect.to_d2d(),
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 Default::default(),
             );
         }
@@ -651,50 +720,54 @@ impl D2dRenderer {
         if text.is_empty() || color.a == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let Some(fmt) = self.wrapped_formats.get(&style) else {
+        let Some(fmt) = self.wrapped_formats.get(&(style, align)) else {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
         self.set_color(color);
         unsafe {
-            let _ = fmt.SetTextAlignment(match align {
-                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            });
             self.target.DrawText(
                 &wide,
                 fmt,
                 &rect.to_d2d(),
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 Default::default(),
             );
         }
     }
 
-    pub fn draw_text_no_trim(&self, origin: Pt, text: &str, style: TextStyle, color: Color) {
+    pub fn draw_text_no_trim(
+        &self,
+        origin: Pt,
+        height: f32,
+        text: &str,
+        style: TextStyle,
+        color: Color,
+    ) {
         if text.is_empty() || color.a == 0 {
             return;
         }
-        let Some(fmt) = self.formats.get(&(style, TextAlign::Left)) else {
+        let Some(fmt) = self.input_formats.get(&style) else {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let Ok(layout) = (unsafe { self.dwrite.CreateTextLayout(&wide, fmt, 10000.0, 40.0) })
-        else {
+        let Ok(layout) = (unsafe {
+            self.dwrite
+                .CreateTextLayout(&wide, fmt, 1_000_000.0, height.max(1.0))
+        }) else {
             return;
         };
         self.set_color(color);
         unsafe {
             self.target.DrawTextLayout(
                 Vector2 {
-                    x: origin.x,
-                    y: origin.y,
+                    x: origin.x.round(),
+                    y: origin.y.round(),
                 },
                 &layout,
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
         }
     }
@@ -706,7 +779,7 @@ impl D2dRenderer {
         let fmt = if max_w > 1000.0 {
             self.formats.get(&(style, TextAlign::Left))
         } else {
-            self.wrapped_formats.get(&style)
+            self.wrapped_formats.get(&(style, TextAlign::Left))
         };
         let Some(fmt) = fmt else {
             return (text.len() as f32 * 6.8, 16.0);
@@ -735,14 +808,17 @@ impl D2dRenderer {
         if text.is_empty() || byte_offset == 0 {
             return 0.0;
         }
-        let clamped = byte_offset.min(text.len());
+        let mut clamped = byte_offset.min(text.len());
+        while clamped > 0 && !text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
         let prefix = &text[..clamped];
         let u16_pos = prefix.encode_utf16().count() as u32;
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let Some(fmt) = self.formats.get(&(style, TextAlign::Left)) else {
+        let Some(fmt) = self.input_formats.get(&style) else {
             return prefix.chars().count() as f32 * 6.8;
         };
-        let Ok(layout) = (unsafe { self.dwrite.CreateTextLayout(&wide, fmt, 10000.0, 40.0) })
+        let Ok(layout) = (unsafe { self.dwrite.CreateTextLayout(&wide, fmt, 1_000_000.0, 20.0) })
         else {
             return prefix.chars().count() as f32 * 6.8;
         };
@@ -763,17 +839,17 @@ impl D2dRenderer {
             return 0;
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let Some(fmt) = self.formats.get(&(style, TextAlign::Left)) else {
+        let Some(fmt) = self.input_formats.get(&style) else {
             return text.len();
         };
-        let Ok(layout) = (unsafe { self.dwrite.CreateTextLayout(&wide, fmt, 10000.0, 40.0) })
+        let Ok(layout) = (unsafe { self.dwrite.CreateTextLayout(&wide, fmt, 1_000_000.0, 20.0) })
         else {
             return text.len();
         };
         let mut is_trailing = Default::default();
         let mut is_inside = Default::default();
         let mut htm = DWRITE_HIT_TEST_METRICS::default();
-        if unsafe { layout.HitTestPoint(rel_x, 8.0, &mut is_trailing, &mut is_inside, &mut htm) }
+        if unsafe { layout.HitTestPoint(rel_x, 10.0, &mut is_trailing, &mut is_inside, &mut htm) }
             .is_err()
         {
             return text.len();
@@ -829,4 +905,19 @@ fn detect_ui_font_family(
         }
     }
     HSTRING::from("Segoe UI")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caret_x_and_hit_test_roundtrip_on_input_layout() {
+        let d2d = D2dRenderer::new().expect("d2d factory");
+        let text = "Hello search";
+        let x5 = d2d.measure_caret_x(text, TextStyle::Body, 5);
+        assert!(x5 > 5.0);
+        let hit = d2d.hit_test_text(text, TextStyle::Body, x5);
+        assert_eq!(hit, 5);
+    }
 }
